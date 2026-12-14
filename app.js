@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '3.4.0';
+const VERSION = '3.5.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -179,7 +179,7 @@ function setTab(name) {
   $('#tabs').hidden = false;
   document.querySelectorAll('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === name));
 }
-const ui = { clientQ: '', prodQ: '', prodGrp: '', orderQ: '', orderGrp: '', onlyStock: false };
+const ui = { clientQ: '', prodQ: '', prodGrp: '', orderQ: '', orderGrp: '', onlyStock: false, orderOnlyStock: localStorage.getItem('orderOnlyStock') !== '0' };
 const STATUS = { draft: 'Черновик', queued: 'Не отправлен', sent: 'Ждёт 1С', loaded: 'В 1С', error: 'Ошибка' };
 const badge = o => `<span class="badge ${o.status}">${STATUS[o.status] || o.status}${o.onec_number ? ' № ' + esc(o.onec_number) : ''}</span>`;
 const orderTotal = o => o.items.reduce((s, i) => s + i.qty * i.price, 0);
@@ -335,6 +335,7 @@ function viewOrder(v, id) {
   const c = S.clients.get(o.client_id);
   setHeader('Заказ: ' + (c ? c.name : ''), '#client/' + encodeURIComponent(o.client_id)); setTab('clients');
   v.innerHTML = `<input class="search" id="q" placeholder="Поиск товара" value="${esc(ui.orderQ)}">
+    <label class="mut" style="display:block;margin:0 0 8px"><input type="checkbox" id="os" ${ui.orderOnlyStock ? 'checked' : ''}> в наличии</label>
     <div id="ch"></div><div id="res"></div>`;
   const bar = document.createElement('div'); bar.className = 'bar';
   bar.innerHTML = `<div class="sum" id="sum"></div><a class="btn" href="#cart/${id}">Корзина</a>`;
@@ -354,7 +355,9 @@ function viewOrder(v, id) {
   const draw = () => {
     $('#ch').innerHTML = chips(ui.orderGrp);
     $('#ch').querySelectorAll('.chip').forEach(b => b.onclick = () => { ui.orderGrp = b.dataset.g; draw(); });
-    const list = productList(ui.orderQ, ui.orderGrp, false);
+    let list = productList(ui.orderQ, ui.orderGrp, false);
+    // «в наличии»: товары с остатком + уже добавленные в заказ (чтобы их можно было убрать)
+    if (ui.orderOnlyStock) list = list.filter(p => (S.stock.get(p.id) || 0) > 0 || o.items.some(x => x.product_id === p.id));
     $('#res').innerHTML = !list.length ? '<div class="empty">Нет товаров</div>' :
       `<div class="list">${list.slice(0, 150).map(p => {
         const s = S.stock.get(p.id) || 0, it = o.items.find(x => x.product_id === p.id);
@@ -371,6 +374,7 @@ function viewOrder(v, id) {
     });
   };
   $('#q').oninput = e => { ui.orderQ = e.target.value; draw(); };
+  $('#os').onchange = e => { ui.orderOnlyStock = e.target.checked; try { localStorage.setItem('orderOnlyStock', e.target.checked ? '1' : '0'); } catch (x) {} draw(); };
   draw(); sum();
 }
 
