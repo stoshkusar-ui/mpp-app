@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '4.0.0';
+const VERSION = '4.1.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -46,8 +46,18 @@ function rebuildStock(rows) {
   S.stock = new Map();
   for (const r of rows) S.stock.set(r.product_id, (S.stock.get(r.product_id) || 0) + r.qty);
 }
-function priceFor(productId, client) {
-  const pt = (client && client.price_type_id) || (S.agent && S.agent.price_type_id);
+// Тип цен клиента по договору (или по умолчанию)
+const clientPT = client => (client && client.price_type_id) || (S.agent && S.agent.price_type_id) || '';
+// Тип цен заказа: выбранный МПП или по договору клиента
+const orderPT = (o, client) => o.price_type_id || clientPT(client);
+// Типы цен для выбора: только из договоров клиентов этого МПП
+function allowedPT() {
+  let ids = (S.agent && Array.isArray(S.agent.price_type_ids) && S.agent.price_type_ids.length) ? S.agent.price_type_ids : null;
+  if (!ids) { const set = new Set(); for (const c of S.clients.values()) { const t = clientPT(c); if (t) set.add(t); } ids = [...set]; }
+  return ids.filter(id => S.price_types.has(id)).map(id => S.price_types.get(id)).sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+}
+function priceFor(productId, client, ptOverride) {
+  const pt = ptOverride || clientPT(client);
   let p = S.prices.get(productId + '|' + pt);
   if (p === undefined && S.agent && S.agent.price_type_id) p = S.prices.get(productId + '|' + S.agent.price_type_id);
   return p || 0;
@@ -121,7 +131,7 @@ function ordersFile(list) {
   const body = { format: 'mpp-orders', version: 1, login: S.agent && S.agent.login, name: S.agent && S.agent.name, key: S.agent && S.agent.key,
     created: new Date().toISOString(), orders: list.map(o => {
       const c = S.clients.get(o.client_id);
-      return { id: o.id, client_id: o.client_id, client_name: c ? c.name : '', doc_date: o.doc_date, ship_date: o.ship_date,
+      return { id: o.id, client_id: o.client_id, client_name: c ? c.name : '', price_type_id: orderPT(o, c), doc_date: o.doc_date, ship_date: o.ship_date,
         comment: o.comment, items: o.items.map(i => ({ product_id: i.product_id, name: (S.products.get(i.product_id) || {}).name || '', qty: i.qty, price: i.price })) };
     }) };
   const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
@@ -387,7 +397,11 @@ function viewOrder(v, id) {
   if (!['draft', 'queued', 'error'].includes(o.status)) { location.hash = '#cart/' + id; return; }
   const c = S.clients.get(o.client_id);
   setHeader('Заказ: ' + (c ? c.name : ''), '#client/' + encodeURIComponent(o.client_id)); setTab('clients');
-  v.innerHTML = `<input class="search" id="q" placeholder="Поиск товара" value="${esc(ui.orderQ)}">
+  const pts = allowedPT(), curPT = orderPT(o, c), defPT = clientPT(c);
+  v.innerHTML = `${pts.length > 1 ? `<label class="f" style="margin-top:0">Тип цен</label>
+    <select class="f" id="pt" style="margin-bottom:8px">${pts.map(t => `<option value="${esc(t.id)}" ${t.id === curPT ? 'selected' : ''}>${esc(t.name)}${t.id === defPT ? ' (по договору)' : ''}</option>`).join('')}
+      ${pts.some(t => t.id === curPT) ? '' : `<option value="${esc(curPT)}" selected>${esc((S.price_types.get(curPT) || {}).name || 'по договору')}</option>`}</select>` : ''}
+    <input class="search" id="q" placeholder="Поиск товара" value="${esc(ui.orderQ)}">
     <label class="mut" style="display:block;margin:0 0 8px"><input type="checkbox" id="os" ${ui.orderOnlyStock ? 'checked' : ''}> в наличии</label>
     <div id="ch"></div><div id="res"></div>`;
   const bar = document.createElement('div'); bar.className = 'bar';
@@ -401,7 +415,7 @@ function viewOrder(v, id) {
     const i = o.items.findIndex(x => x.product_id === pid);
     if (qty === 0) { if (i >= 0) o.items.splice(i, 1); }
     else if (i >= 0) o.items[i].qty = qty;
-    else o.items.push({ product_id: pid, qty, price: priceFor(pid, c) });
+    else o.items.push({ product_id: pid, qty, price: priceFor(pid, c, orderPT(o, c)) });
     sum(); save();
     return qty;
   };
@@ -415,7 +429,7 @@ function viewOrder(v, id) {
       `<div class="list">${list.slice(0, 150).map(p => {
         const s = S.stock.get(p.id) || 0, it = o.items.find(x => x.product_id === p.id);
         return `<div class="row ${it ? 'has' : ''}" data-id="${esc(p.id)}"><div class="main"><div class="nm">${esc(p.name)}</div>
-          <div class="sub">${money(priceFor(p.id, c))} ₸ · <span class="${s > 0 ? 'ok' : 'bad'}">ост. ${qfmt(s)}</span> ${esc(p.unit || '')}</div></div>
+          <div class="sub">${money(priceFor(p.id, c, orderPT(o, c)))} ₸ · <span class="${s > 0 ? 'ok' : 'bad'}">ост. ${qfmt(s)}</span> ${esc(p.unit || '')}</div></div>
           <div class="qty"><button data-d="-1">−</button><input inputmode="decimal" value="${it ? it.qty : ''}" placeholder="0"><button data-d="1">+</button></div></div>`;
       }).join('')}</div>${list.length > 150 ? `<div class="more">Показано 150 из ${list.length}. Уточните поиск.</div>` : ''}`;
     $('#res').querySelectorAll('.row').forEach(r => {
@@ -427,6 +441,13 @@ function viewOrder(v, id) {
     });
   };
   $('#q').oninput = e => { ui.orderQ = e.target.value; draw(); };
+  if ($('#pt')) $('#pt').onchange = e => {
+    o.price_type_id = e.target.value === defPT ? '' : e.target.value;
+    for (const i of o.items) i.price = priceFor(i.product_id, c, orderPT(o, c));   // пересчёт цен заказа
+    const zero = o.items.filter(i => !i.price).length;
+    sum(); save(); draw();
+    toast('Цены пересчитаны: ' + ((S.price_types.get(orderPT(o, c)) || {}).name || '') + (zero ? `. Без цены: ${zero} поз.` : ''));
+  };
   $('#os').onchange = e => { ui.orderOnlyStock = e.target.checked; try { localStorage.setItem('orderOnlyStock', e.target.checked ? '1' : '0'); } catch (x) {} draw(); };
   draw(); sum();
 }
@@ -443,6 +464,7 @@ function viewCart(v, id) {
   v.innerHTML = `<div class="card"><h2>${esc(c ? c.name : '')}</h2>
     <div class="kv"><span class="mut">Статус</span>${badge(o)}</div>
     ${o.error ? `<div class="bad" style="font-size:14px">${esc(o.error)}</div>` : ''}
+    <div class="kv"><span class="mut">Тип цен</span><span>${esc((S.price_types.get(orderPT(o, c)) || {}).name || '—')}${o.price_type_id ? ' <span class="warn">(выбран)</span>' : ''}</span></div>
     <div class="kv"><span class="mut">Сумма</span><b>${money(orderTotal(o))} ₸</b></div></div>
     ${edit ? `<label class="f">Дата отгрузки</label><input class="f" type="date" id="sd" value="${esc(o.ship_date)}" min="${today()}">
     <label class="f">Комментарий</label><textarea class="f" id="cm" rows="2">${esc(o.comment)}</textarea>` :
@@ -475,8 +497,8 @@ function viewCart(v, id) {
     $('#del').onclick = async () => { if (await askDeleteOrder(o)) location.hash = '#orders'; };
   } else {
     $('#copy').onclick = async () => {
-      const n = { id: uuid(), client_id: o.client_id, doc_date: today(), ship_date: '', comment: '', status: 'draft', created: Date.now(),
-        items: o.items.filter(i => S.products.has(i.product_id)).map(i => ({ product_id: i.product_id, qty: i.qty, price: priceFor(i.product_id, c) })) };
+      const n = { id: uuid(), client_id: o.client_id, price_type_id: o.price_type_id || '', doc_date: today(), ship_date: '', comment: '', status: 'draft', created: Date.now(),
+        items: o.items.filter(i => S.products.has(i.product_id)).map(i => ({ product_id: i.product_id, qty: i.qty, price: priceFor(i.product_id, c, orderPT(o, c)) })) };
       await putOrder(n); location.hash = '#cart/' + n.id;
     };
   }
