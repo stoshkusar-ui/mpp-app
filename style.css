@@ -48,3 +48,6 @@ input.f,textarea.f,select.f{width:100%;padding:11px;font-size:16px;border:1px so
 .empty{text-align:center;color:var(--mut);padding:30px 10px}
 .login{max-width:380px;margin:40px auto}
 .more{text-align:center;color:var(--mut);font-size:13px;padding:10px}
+.fab{position:fixed;right:18px;bottom:calc(74px + env(safe-area-inset-bottom));width:58px;height:58px;border-radius:50%;background:var(--c);color:#fff;font-size:34px;line-height:56px;text-align:center;text-decoration:none;box-shadow:0 3px 10px rgba(0,0,0,.25);z-index:6}
+.fab:active{filter:brightness(.9)}
+main{padding-bottom:calc(140px + env(safe-area-inset-bottom))}

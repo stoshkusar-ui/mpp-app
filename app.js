@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '3.0.0';
+const VERSION = '3.1.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -197,6 +197,7 @@ function render() {
     case 'cart': return viewCart(v, arg);
     case 'products': return viewProducts(v);
     case 'orders': return viewOrders(v);
+    case 'pick': return viewPickClient(v);
     case 'sync': return viewSync(v);
     default: return viewClients(v);
   }
@@ -249,10 +250,31 @@ function viewClient(v, id) {
     ${c.has_contract === false ? '<div class="bad" style="font-size:14px;margin-top:6px">Нет договора с покупателем: заказ не загрузится в 1С. Сообщите в офис.</div>' : ''}</div>
     <button class="btn" id="new">+ Новый заказ</button>
     ${orders.length ? `<div class="list">${orders.map(orderRow).join('')}</div>` : ''}`;
-  $('#new').onclick = async () => {
-    const o = { id: uuid(), client_id: id, doc_date: today(), ship_date: '', comment: '', items: [], status: 'draft', created: Date.now() };
-    await putOrder(o); location.hash = '#order/' + o.id;
+  $('#new').onclick = () => newOrder(id);
+}
+async function newOrder(clientId) {
+  const o = { id: uuid(), client_id: clientId, doc_date: today(), ship_date: '', comment: '', items: [], status: 'draft', created: Date.now() };
+  await putOrder(o); location.hash = '#order/' + o.id;
+}
+// Выбор клиента для нового заказа (кнопка «+» на вкладке «Заказы»)
+function viewPickClient(v) {
+  setHeader('Новый заказ: клиент', '#orders'); setTab('orders');
+  v.innerHTML = `<input class="search" id="q" placeholder="Поиск клиента, БИН, адрес" value="${esc(ui.pickQ || '')}"><div id="res"></div>`;
+  const draw = () => {
+    const q = (ui.pickQ || '').toLowerCase();
+    let list = [...S.clients.values()];
+    if (q) list = list.filter(c => (c.name + ' ' + (c.bin || '') + ' ' + (c.address || '')).toLowerCase().includes(q));
+    list.sort((a, b) => a.name.localeCompare(b.name, 'ru', { numeric: true }));
+    $('#res').innerHTML = !list.length ? '<div class="empty">Ничего не найдено</div>' :
+      `<div class="list">${list.slice(0, 300).map(c => `<a class="row" data-id="${esc(c.id)}">
+        <div class="main"><div class="nm">${esc(c.name)}</div><div class="sub">${esc(c.address || c.bin || '')}</div></div>
+        ${c.has_contract === false ? '<div class="rt bad">нет договора</div>' : ''}</a>`).join('')}</div>
+        ${list.length > 300 ? `<div class="more">Показано 300 из ${list.length}. Уточните поиск.</div>` : ''}`;
+    $('#res').querySelectorAll('a.row').forEach(a => a.onclick = () => newOrder(a.dataset.id));
   };
+  $('#q').oninput = e => { ui.pickQ = e.target.value; draw(); };
+  draw();
+  $('#q').focus();
 }
 function orderRow(o) {
   const c = S.clients.get(o.client_id);
@@ -393,7 +415,8 @@ function viewOrders(v) {
   const list = [...S.orders.values()].sort((a, b) => b.created - a.created);
   const q = list.filter(o => o.status === 'queued').length;
   v.innerHTML = (q ? `<button class="btn" id="sendAll">Отправить в офис (${q})</button>` : '')
-    + (list.length ? `<div class="list">${list.slice(0, 300).map(orderRow).join('')}</div>` : '<div class="empty">Заказов нет</div>');
+    + (list.length ? `<div class="list">${list.slice(0, 300).map(orderRow).join('')}</div>` : '<div class="empty">Заказов нет.<br>Нажмите «+», чтобы выбрать клиента и создать заказ.</div>')
+    + `<a class="fab" href="#pick" aria-label="Новый заказ">+</a>`;
   if (q) $('#sendAll').onclick = sendOrders;
 }
 
