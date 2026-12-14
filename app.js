@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '3.3.0';
+const VERSION = '3.4.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -147,7 +147,7 @@ async function sendOrders() {
   }
   if (!ok) return;
   for (const o of list) { o.status = 'sent'; o.error = null; o.sentAt = Date.now(); await putOrder(o); }
-  toast(`Отправлено заказов: ${list.length}. Номера счетов придут с ответом бота и следующим файлом данных.`);
+  toast(`Заказов в файле: ${list.length}. В Telegram выберите чат с ботом и нажмите «Отправить». Бот ответит «Файл получен».`);
   render();
 }
 
@@ -395,7 +395,10 @@ function viewCart(v, id) {
       <button class="btn" id="send" ${o.items.length ? '' : 'disabled'}>Сохранить и отправить в офис</button>
       <button class="btn sec" id="later" ${o.items.length ? '' : 'disabled'}>Сохранить, отправить позже</button>
       <button class="btn danger" id="del">Удалить заказ</button>` :
-      `<button class="btn sec" id="copy">Повторить заказ</button>`}`;
+      (o.status === 'sent' ? `<div class="card mut" style="font-size:14px">Если в чате с ботом нет ответа «Файл получен…», значит файл не дошёл. Нажмите «Отправить ещё раз» и в Telegram выберите чат с ботом и нажмите «Отправить». Дубля в 1С не будет.</div>
+      <button class="btn" id="resend">Отправить ещё раз</button>` : '')
+      + `<button class="btn sec" id="copy">Повторить заказ</button>`}`;
+  if (!edit && o.status === 'sent') $('#resend').onclick = async () => { o.status = 'queued'; await putOrder(o); location.hash = '#orders'; await sendOrders(); };
   if (edit) {
     $('#sd').onchange = e => { o.ship_date = e.target.value; putOrder(o); };
     $('#cm').onchange = e => { o.comment = e.target.value; putOrder(o); };
@@ -425,8 +428,10 @@ function viewOrders(v) {
   const list = [...S.orders.values()].sort((a, b) => b.created - a.created);
   const q = list.filter(o => o.status === 'queued').length;
   const loaded = list.filter(o => o.status === 'loaded').length;
+  const waiting = list.filter(o => o.status === 'sent').length;
   v.innerHTML = (q ? `<button class="btn" id="sendAll">Отправить в офис (${q})</button>` : '')
     + (list.length ? `<div class="list">${list.slice(0, 300).map(o => orderRow(o, true)).join('')}</div>` : '<div class="empty">Заказов нет.<br>Нажмите «+», чтобы выбрать клиента и создать заказ.</div>')
+    + (waiting ? `<button class="btn sec" id="resendAll">Отправить ещё раз ждущие 1С (${waiting})</button>` : '')
     + (loaded ? `<button class="btn sec" id="delLoaded">Удалить загруженные в 1С (${loaded})</button>` : '')
     + `<a class="fab" href="#pick" aria-label="Новый заказ">+</a>`;
   if (q) $('#sendAll').onclick = sendOrders;
@@ -435,6 +440,10 @@ function viewOrders(v) {
     const o = S.orders.get(b.dataset.del);
     if (o && await askDeleteOrder(o)) render();
   });
+  if (waiting) $('#resendAll').onclick = async () => {
+    for (const o of list.filter(o => o.status === 'sent')) { o.status = 'queued'; await putOrder(o); }
+    await sendOrders();
+  };
   if (loaded) $('#delLoaded').onclick = async () => {
     if (!confirm(`Удалить с телефона ${loaded} заказ(ов), уже загруженных в 1С? Счета в 1С останутся.`)) return;
     for (const o of list.filter(o => o.status === 'loaded')) await delOrder(o.id);
