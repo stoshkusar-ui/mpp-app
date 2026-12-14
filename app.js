@@ -1,9 +1,9 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '4.2.0';
+const VERSION = '4.3.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 const qfmt = n => (Math.round((n || 0) * 1000) / 1000).toLocaleString('ru-RU');
 const today = () => new Date().toISOString().slice(0, 10);
 const uuid = () => crypto.randomUUID ? crypto.randomUUID()
@@ -76,7 +76,7 @@ function priceFor(productId, client, ptOverride) {
   const pt = ptOverride || clientPT(client);
   let p = S.prices.get(productId + '|' + pt);
   if (p === undefined && S.agent && S.agent.price_type_id) p = S.prices.get(productId + '|' + S.agent.price_type_id);
-  return p || 0;
+  return Math.round(p || 0);   // целые тенге: округление по правилам математики
 }
 
 // ---------- обмен файлами (через Telegram) ----------
@@ -160,7 +160,7 @@ function ordersFile(list) {
     created: new Date().toISOString(), orders: list.map(o => {
       const c = S.clients.get(o.client_id);
       return { id: o.id, client_id: o.client_id, client_name: c ? c.name : '', price_type_id: orderPT(o, c), doc_date: o.doc_date, ship_date: o.ship_date,
-        comment: o.comment, items: o.items.map(i => ({ product_id: i.product_id, name: (S.products.get(i.product_id) || {}).name || '', qty: i.qty, price: i.price })) };
+        comment: o.comment, items: o.items.map(i => ({ product_id: i.product_id, name: (S.products.get(i.product_id) || {}).name || '', qty: i.qty, price: Math.round(i.price || 0) })) };
     }) };
   const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   return new File([JSON.stringify(body)], `ZAKAZY_${name}_${stamp}.json`, { type: 'application/json' });
@@ -430,6 +430,7 @@ function viewOrder(v, id) {
   if (!['draft', 'queued', 'error'].includes(o.status)) { location.hash = '#cart/' + id; return; }
   const c = S.clients.get(o.client_id);
   setHeader('Заказ: ' + (c ? c.name : ''), '#client/' + encodeURIComponent(o.client_id)); setTab('clients');
+  for (const i of o.items) i.price = Math.round(i.price || 0);   // старые черновики с тиынами
   const pts = allowedPT(), curPT = orderPT(o, c), defPT = clientPT(c);
   v.innerHTML = `${pts.length > 1 ? `<label class="f" style="margin-top:0">Тип цен</label>
     <select class="f" id="pt" style="margin-bottom:8px">${pts.map(t => `<option value="${esc(t.id)}" ${t.id === curPT ? 'selected' : ''}>${esc(t.name)}${t.id === defPT ? ' (по договору)' : ''}</option>`).join('')}
