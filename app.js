@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '3.1.0';
+const VERSION = '3.2.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -249,7 +249,7 @@ function viewClient(v, id) {
     ${pt ? `<div class="kv"><span class="mut">Цены</span><span>${esc(pt.name)}</span></div>` : ''}
     ${c.has_contract === false ? '<div class="bad" style="font-size:14px;margin-top:6px">Нет договора с покупателем: заказ не загрузится в 1С. Сообщите в офис.</div>' : ''}</div>
     <button class="btn" id="new">+ Новый заказ</button>
-    ${orders.length ? `<div class="list">${orders.map(orderRow).join('')}</div>` : ''}`;
+    ${orders.length ? `<div class="list">${orders.map(o => orderRow(o)).join('')}</div>` : ''}`;
   $('#new').onclick = () => newOrder(id);
 }
 async function newOrder(clientId) {
@@ -276,12 +276,22 @@ function viewPickClient(v) {
   draw();
   $('#q').focus();
 }
-function orderRow(o) {
+function orderRow(o, withDel) {
   const c = S.clients.get(o.client_id);
   const href = o.status === 'draft' || o.status === 'queued' || o.status === 'error' ? `#order/${o.id}` : `#cart/${o.id}`;
   return `<a class="row" href="${href}"><div class="main"><div class="nm">${esc(c ? c.name : 'Клиент удалён')}</div>
     <div class="sub">${new Date(o.created).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' })} · ${o.items.length} поз. ${o.error ? '<span class="bad">· ' + esc(o.error) + '</span>' : ''}</div></div>
-    <div class="rt">${money(orderTotal(o))}<br>${badge(o)}</div></a>`;
+    <div class="rt">${money(orderTotal(o))}<br>${badge(o)}</div>${withDel ? `<button class="del" data-del="${o.id}" aria-label="Удалить заказ">🗑</button>` : ''}</a>`;
+}
+// Удаление заказа с телефона (с подтверждением)
+async function askDeleteOrder(o) {
+  const c = S.clients.get(o.client_id);
+  const name = c ? c.name : 'клиент удалён';
+  let msg = `Удалить заказ «${name}» на ${money(orderTotal(o))} ₸?`;
+  if (o.status === 'sent') msg += '\n\nЗаказ уже отправлен в офис. Удаление с телефона не отменяет его — если нужно отменить, сообщите в офис.';
+  else if (o.status === 'loaded') msg += '\n\nСчёт в 1С' + (o.onec_number ? ' № ' + o.onec_number : '') + ' останется — заказ удалится только с телефона.';
+  if (!confirm(msg)) return false;
+  await delOrder(o.id); toast('Заказ удалён'); return true;
 }
 
 function productList(filterQ, grp, onlyStock) {
@@ -400,7 +410,7 @@ function viewCart(v, id) {
       o.ship_date = $('#sd').value; o.comment = $('#cm').value; o.status = 'queued'; o.error = null;
       await putOrder(o); toast('Заказ сохранён. Отправьте все заказы на вкладке «Заказы»'); location.hash = '#orders';
     };
-    $('#del').onclick = async () => { if (confirm('Удалить заказ?')) { await delOrder(o.id); location.hash = '#orders'; } };
+    $('#del').onclick = async () => { if (await askDeleteOrder(o)) location.hash = '#orders'; };
   } else {
     $('#copy').onclick = async () => {
       const n = { id: uuid(), client_id: o.client_id, doc_date: today(), ship_date: '', comment: '', status: 'draft', created: Date.now(),
@@ -414,10 +424,22 @@ function viewOrders(v) {
   setHeader('Заказы'); setTab('orders');
   const list = [...S.orders.values()].sort((a, b) => b.created - a.created);
   const q = list.filter(o => o.status === 'queued').length;
+  const loaded = list.filter(o => o.status === 'loaded').length;
   v.innerHTML = (q ? `<button class="btn" id="sendAll">Отправить в офис (${q})</button>` : '')
-    + (list.length ? `<div class="list">${list.slice(0, 300).map(orderRow).join('')}</div>` : '<div class="empty">Заказов нет.<br>Нажмите «+», чтобы выбрать клиента и создать заказ.</div>')
+    + (list.length ? `<div class="list">${list.slice(0, 300).map(o => orderRow(o, true)).join('')}</div>` : '<div class="empty">Заказов нет.<br>Нажмите «+», чтобы выбрать клиента и создать заказ.</div>')
+    + (loaded ? `<button class="btn sec" id="delLoaded">Удалить загруженные в 1С (${loaded})</button>` : '')
     + `<a class="fab" href="#pick" aria-label="Новый заказ">+</a>`;
   if (q) $('#sendAll').onclick = sendOrders;
+  v.querySelectorAll('button.del').forEach(b => b.onclick = async e => {
+    e.preventDefault(); e.stopPropagation();
+    const o = S.orders.get(b.dataset.del);
+    if (o && await askDeleteOrder(o)) render();
+  });
+  if (loaded) $('#delLoaded').onclick = async () => {
+    if (!confirm(`Удалить с телефона ${loaded} заказ(ов), уже загруженных в 1С? Счета в 1С останутся.`)) return;
+    for (const o of list.filter(o => o.status === 'loaded')) await delOrder(o.id);
+    toast('Загруженные заказы удалены с телефона'); render();
+  };
 }
 
 function viewSync(v) {
