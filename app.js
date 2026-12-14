@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '3.2.0';
+const VERSION = '3.3.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -458,10 +458,29 @@ function viewSync(v) {
     <button class="btn sec" id="pick">Загрузить файл данных</button>
     <div class="card mut" style="font-size:14px">Свежие остатки: напишите боту в Telegram «<b>обновить</b>», откройте присланный файл → «Поделиться» → «МПП Заказы».</div>
     <button class="btn danger" id="reset">Удалить данные с телефона</button>
+    <button class="btn sec" id="upd">Проверить обновление приложения</button>
     <div class="more">Версия ${VERSION}</div>`;
+  $('#upd').onclick = checkUpdate;
   $('#send').onclick = sendOrders;
   $('#pick').onclick = pickFile;
   $('#reset').onclick = resetAll;
+}
+
+// Проверка новой версии приложения: заказы и данные не трогаем, обновляем только файлы программы
+async function checkUpdate() {
+  if (!navigator.onLine) { toast('Нет интернета'); return; }
+  try {
+    const r = await fetch('app.js?t=' + Date.now(), { cache: 'no-store' });
+    const m = (await r.text()).match(/VERSION = '([^']+)'/);
+    const latest = m ? m[1] : '';
+    if (latest && latest === VERSION) { toast('У вас последняя версия ' + VERSION); return; }
+    toast('Обновляю до версии ' + latest + '…');
+    const keys = await caches.keys();
+    await Promise.all(keys.filter(k => k !== 'mpp-inbox').map(k => caches.delete(k)));
+    const reg = navigator.serviceWorker && await navigator.serviceWorker.getRegistration();
+    if (reg) await reg.update().catch(() => {});
+    setTimeout(() => location.reload(), 800);
+  } catch (e) { toast('Не удалось проверить: ' + e.message); }
 }
 
 // ---------- запуск ----------
@@ -476,6 +495,14 @@ function viewSync(v) {
   else if (location.hash === '#import' || !location.hash) location.hash = '#clients';
   render();
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') importShared().then(render); });
-  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
+    // новая версия приложения установилась — перезапускаемся один раз (данные и заказы сохраняются)
+    let reloaded = !navigator.serviceWorker.controller; // первая установка — перезапуск не нужен
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloaded) { reloaded = true; location.reload(); } });
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && navigator.serviceWorker) navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => {});
+  });
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
 })();
