@@ -53,3 +53,6 @@ input.f,textarea.f,select.f{width:100%;padding:11px;font-size:16px;border:1px so
 main{padding-bottom:calc(140px + env(safe-area-inset-bottom))}
 .row .del{flex:none;width:40px;height:40px;border:0;border-radius:8px;background:none;font-size:20px;color:var(--bad);margin-right:-6px}
 .row .del:active{background:#fde2e1}
+#loader{position:fixed;left:50%;top:70px;transform:translateX(-50%);background:#fff;border:1px solid var(--line);box-shadow:0 3px 12px rgba(0,0,0,.15);border-radius:12px;padding:10px 16px;font-size:14px;z-index:20;display:flex;gap:10px;align-items:center}
+#loader[hidden]{display:none}
+.spinner{width:18px;height:18px;border:3px solid #d6e4ef;border-top-color:var(--c);border-radius:50%;animation:spin 0.8s linear infinite}

@@ -1,5 +1,5 @@
 // Офлайн-кэш приложения + приём файла через «Поделиться → МПП Заказы»
-const CACHE = 'mpp-v4.1.0';
+const CACHE = 'mpp-v4.2.0';
 const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' }))))); self.skipWaiting(); });
 self.addEventListener('activate', e => {
@@ -25,9 +25,12 @@ self.addEventListener('fetch', e => {
     return;
   }
   if (e.request.method !== 'GET') return;
-  // всегда сверяемся с сервером (no-cache), чтобы новая версия приходила сразу; без сети — из кэша
-  e.respondWith(fetch(e.request, { cache: 'no-cache' }).then(r => {
-    if (r.ok) { const cp = r.clone(); caches.open(CACHE).then(c => c.put(e.request, cp)); }
-    return r;
-  }).catch(() => caches.match(e.request).then(r => r || caches.match('index.html'))));
+  // Мгновенный запуск: программа берётся из памяти телефона, обновление скачивается в фоне
+  // (новая версия приходит вместе с новым sw.js — он проверяется при каждом открытии)
+  e.respondWith(caches.open(CACHE).then(async c => {
+    const hit = await c.match(e.request, { ignoreSearch: e.request.mode === 'navigate' });
+    const net = fetch(e.request, { cache: 'no-cache' }).then(r => { if (r.ok) c.put(e.request, r.clone()); return r; });
+    if (hit) { net.catch(() => {}); return hit; }
+    return net.catch(() => c.match('index.html'));
+  }));
 });

@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '4.1.0';
+const VERSION = '4.2.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -32,16 +32,32 @@ async function delOrder(id) { const t = tx(['orders'], 'readwrite'); t.objectSto
 const S = { agent: null, created: '', clients: new Map(), products: new Map(), prices: new Map(), stock: new Map(),
   warehouses: new Map(), price_types: new Map(), orders: new Map(), groups: [], syncing: false, lastSync: 0 };
 
-async function loadAll() {
-  for (const s of ['warehouses', 'price_types', 'clients', 'products', 'orders']) {
-    S[s] = new Map((await getAll(s)).map(x => [x.id, x]));
-  }
-  S.prices = new Map((await getAll('prices')).map(x => [x.id, x.price]));
-  rebuildStock(await getAll('stock'));
-  S.groups = [...new Set([...S.products.values()].map(p => p.grp).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru', { numeric: true }));
-  S.lastSync = await kvGet('lastSync', 0);
-  S.created = await kvGet('created', '');
+// Чтение нескольких хранилищ одной транзакцией, параллельно
+function getMany(names) {
+  return new Promise((res, rej) => {
+    const t = tx(names), out = {};
+    names.forEach(n => { const r = t.objectStore(n).getAll(); r.onsuccess = () => { out[n] = r.result; }; });
+    t.oncomplete = () => res(out); t.onerror = t.onabort = () => rej(t.error);
+  });
 }
+// Этап 1 (быстро): МПП, клиенты, заказы — сразу показываем экран
+async function loadCore() {
+  const d = await getMany(['kv', 'warehouses', 'price_types', 'clients', 'orders']);
+  const kv = new Map(d.kv.map(x => [x.k, x.v]));
+  S.agent = kv.get('agent') || null; S.lastSync = kv.get('lastSync') || 0; S.created = kv.get('created') || '';
+  for (const n of ['warehouses', 'price_types', 'clients', 'orders']) S[n] = new Map(d[n].map(x => [x.id, x]));
+}
+// Этап 2 (в фоне): товары, цены, остатки
+let catalogReady = false;
+async function loadCatalog() {
+  const d = await getMany(['products', 'prices', 'stock']);
+  S.products = new Map(d.products.map(x => [x.id, x]));
+  S.prices = new Map(d.prices.map(x => [x.id, x.price]));
+  rebuildStock(d.stock);
+  S.groups = [...new Set(d.products.map(p => p.grp).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru', { numeric: true }));
+  catalogReady = true;
+}
+async function loadAll() { await loadCore(); await loadCatalog(); }
 function rebuildStock(rows) {
   S.stock = new Map();
   for (const r of rows) S.stock.set(r.product_id, (S.stock.get(r.product_id) || 0) + r.qty);
@@ -117,12 +133,24 @@ function pickFile() {
 
 // Файл, присланный через «Поделиться → МПП Заказы» (сохраняет service worker)
 async function importShared() {
-  if (!('caches' in window)) return;
+  if (!('caches' in window)) return false;
   const c = await caches.open('mpp-inbox');
   const r = await c.match('inbox');
-  if (!r) return;
+  if (!r) return false;
   await c.delete('inbox');
-  try { await importData(await r.text()); } catch (e) { toast(e.message); }
+  try { return await importData(await r.text()); } catch (e) { toast(e.message); return false; }
+}
+let inboxBusy = false;
+async function checkInbox() {
+  if (inboxBusy) return; inboxBusy = true;
+  const loader = $('#loader');
+  try {
+    const c = 'caches' in window && await caches.open('mpp-inbox');
+    if (!c || !(await c.match('inbox'))) return;
+    loader.hidden = false;
+    if (await importShared()) { catalogReady = true; if (location.hash === '#import' || location.hash === '#welcome') history.replaceState(null, '', '#clients'); }
+    render();
+  } finally { loader.hidden = true; inboxBusy = false; }
 }
 
 // Заказы → файл → «Поделиться» → чат с ботом в Telegram
@@ -251,9 +279,14 @@ function render() {
   updateNet();
   const v = $('#view'); const [route, arg] = location.hash.slice(1).split('/');
   if (!S.agent) return viewWelcome(v);
-  if (route === 'import') { location.hash = '#clients'; importShared().then(render); return; }
+  if (route === 'import') { history.replaceState(null, '', '#clients'); checkInbox(); return render(); }
   $('#tabs').hidden = false;
   const bar = document.querySelector('.bar'); if (bar) bar.remove();
+  if (!catalogReady && (route === 'order' || route === 'products' || route === 'cart')) {
+    setHeader(route === 'products' ? 'Остатки' : 'Заказ', route === 'products' ? null : '#orders');
+    setTab(route === 'products' ? 'products' : 'orders');
+    v.innerHTML = '<div class="empty">Загружаю товары и цены…</div>'; return;
+  }
   switch (route) {
     case 'client': return viewClient(v, decodeURIComponent(arg));
     case 'order': return viewOrder(v, arg);
@@ -577,24 +610,32 @@ async function checkUpdate() {
 // ---------- запуск ----------
 (async function start() {
   await openDB();
-  S.agent = await kvGet('agent', null);
-  await loadAll();
+  await loadCore();                         // 1) клиенты и заказы — экран сразу
   $('#syncBtn').onclick = () => { location.hash = '#sync'; };
   window.addEventListener('hashchange', render);
-  await importShared();                    // файл, присланный через «Поделиться»
-  if (!S.agent) location.hash = '#welcome';
-  else if (location.hash === '#import' || !location.hash) location.hash = '#clients';
+  if (!S.agent) { if (location.hash !== '#welcome') location.hash = '#welcome'; }
+  else if (location.hash === '#import' || location.hash === '#welcome' || !location.hash) history.replaceState(null, '', '#clients');
   render();
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') importShared().then(render); });
+  loadCatalog().then(() => {                 // 2) товары/цены — в фоне; перерисовываем только экраны, где они нужны
+    const r = location.hash.slice(1).split('/')[0];
+    if (['order', 'products', 'cart', 'sync'].includes(r)) render();
+  }).catch(e => toast('Ошибка чтения данных: ' + e.message));
+  checkInbox();                             // 3) файл, присланный через «Поделиться», — в фоне
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    checkInbox();
+    if (navigator.serviceWorker) navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => {});
+  });
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
-    // новая версия приложения установилась — перезапускаемся один раз (данные и заказы сохраняются)
+    // новая версия приложения скачалась в фоне — тихо перезапускаемся (данные и заказы сохраняются)
     let reloaded = !navigator.serviceWorker.controller; // первая установка — перезапуск не нужен
-    navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloaded) { reloaded = true; location.reload(); } });
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (reloaded) return; reloaded = true;
+      if (location.hash.startsWith('#order/') || location.hash.startsWith('#cart/')) toast('Приложение обновлено — изменения применятся при следующем открытии');
+      else location.reload();
+    });
   }
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && navigator.serviceWorker) navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => {});
-  });
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
   window.addEventListener('online', flushQueue);
   setTimeout(flushQueue, 1500);
