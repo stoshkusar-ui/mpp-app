@@ -1,0 +1,436 @@
+'use strict';
+// МПП Заказы — офлайн-приложение торгового представителя
+const VERSION = '3.0.0';
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const qfmt = n => (Math.round((n || 0) * 1000) / 1000).toLocaleString('ru-RU');
+const today = () => new Date().toISOString().slice(0, 10);
+const uuid = () => crypto.randomUUID ? crypto.randomUUID()
+  : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16));
+
+// ---------- IndexedDB ----------
+const STORES = ['kv', 'warehouses', 'price_types', 'clients', 'products', 'prices', 'stock', 'orders'];
+let idb;
+function openDB() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('mpp', 1);
+    r.onupgradeneeded = () => STORES.forEach(s => r.result.objectStoreNames.contains(s) || r.result.createObjectStore(s, { keyPath: s === 'kv' ? 'k' : 'id' }));
+    r.onsuccess = () => res(idb = r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+const tx = (stores, mode = 'readonly') => idb.transaction(stores, mode);
+const done = t => new Promise((res, rej) => { t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error); });
+const getAll = s => new Promise((res, rej) => { const r = tx([s]).objectStore(s).getAll(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+async function kvGet(k, def) { const r = await new Promise(res => { const q = tx(['kv']).objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(); }); return r ? r.v : def; }
+async function kvSet(k, v) { const t = tx(['kv'], 'readwrite'); t.objectStore('kv').put({ k, v }); await done(t); }
+async function putOrder(o) { const t = tx(['orders'], 'readwrite'); t.objectStore('orders').put(o); await done(t); S.orders.set(o.id, o); }
+async function delOrder(id) { const t = tx(['orders'], 'readwrite'); t.objectStore('orders').delete(id); await done(t); S.orders.delete(id); }
+
+// ---------- состояние в памяти ----------
+const S = { agent: null, created: '', clients: new Map(), products: new Map(), prices: new Map(), stock: new Map(),
+  warehouses: new Map(), price_types: new Map(), orders: new Map(), groups: [], syncing: false, lastSync: 0 };
+
+async function loadAll() {
+  for (const s of ['warehouses', 'price_types', 'clients', 'products', 'orders']) {
+    S[s] = new Map((await getAll(s)).map(x => [x.id, x]));
+  }
+  S.prices = new Map((await getAll('prices')).map(x => [x.id, x.price]));
+  rebuildStock(await getAll('stock'));
+  S.groups = [...new Set([...S.products.values()].map(p => p.grp).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru', { numeric: true }));
+  S.lastSync = await kvGet('lastSync', 0);
+  S.created = await kvGet('created', '');
+}
+function rebuildStock(rows) {
+  S.stock = new Map();
+  for (const r of rows) S.stock.set(r.product_id, (S.stock.get(r.product_id) || 0) + r.qty);
+}
+function priceFor(productId, client) {
+  const pt = (client && client.price_type_id) || (S.agent && S.agent.price_type_id);
+  let p = S.prices.get(productId + '|' + pt);
+  if (p === undefined && S.agent && S.agent.price_type_id) p = S.prices.get(productId + '|' + S.agent.price_type_id);
+  return p || 0;
+}
+
+// ---------- обмен файлами (через Telegram) ----------
+const DATA_STORES = ['warehouses', 'price_types', 'clients', 'products', 'prices', 'stock'];
+
+// Файл данных от 1С: {format:'mpp-data', agent, created, tables, orders}
+async function importData(text) {
+  let d;
+  try { d = JSON.parse(text); } catch (e) { throw new Error('Это не файл данных МПП'); }
+  if (!d || d.format !== 'mpp-data' || !d.tables || !d.agent) throw new Error('Это не файл данных МПП');
+  if (S.agent && S.agent.login && S.agent.login.toLowerCase() !== String(d.agent.login).toLowerCase()) {
+    const unsent = [...S.orders.values()].filter(o => o.status === 'queued' || o.status === 'draft').length;
+    if (!confirm(`Файл для другого МПП (${d.agent.name || d.agent.login}). Заменить данные на телефоне?` + (unsent ? ` Неотправленные заказы (${unsent}) будут удалены.` : ''))) return false;
+    const t0 = tx(STORES, 'readwrite'); STORES.forEach(s => t0.objectStore(s).clear()); await done(t0);
+  }
+  const prev = await kvGet('created', '');
+  if (prev && d.created < prev && !confirm('Этот файл старее уже загруженного. Всё равно загрузить?')) return false;
+  const t = tx(STORES, 'readwrite');
+  for (const name of DATA_STORES) {
+    if (!Array.isArray(d.tables[name])) continue;
+    const st = t.objectStore(name); st.clear();
+    for (const row of d.tables[name]) {
+      if (!row.id) row.id = row.product_id + '|' + (name === 'prices' ? row.price_type_id : row.warehouse_id);
+      st.put(row);
+    }
+  }
+  const ost = t.objectStore('orders');
+  let changed = 0;
+  for (const x of d.orders || []) {
+    const o = S.orders.get(x.id);
+    if (o && (o.status !== x.status || o.onec_number !== x.onec_number)) {
+      o.status = x.status; o.onec_number = x.onec_number; o.error = x.error || null; ost.put(o); changed++;
+    }
+  }
+  const kv = t.objectStore('kv');
+  kv.put({ k: 'agent', v: d.agent }); kv.put({ k: 'created', v: d.created }); kv.put({ k: 'lastSync', v: Date.now() });
+  await done(t);
+  S.agent = d.agent;
+  await loadAll();
+  toast(`Данные на ${fmtCreated(d.created)} загружены: ${S.clients.size} клиентов, ${S.products.size} товаров` + (changed ? `, статусов заказов: ${changed}` : ''));
+  return true;
+}
+const fmtCreated = c => c ? new Date(c).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+
+function pickFile() {
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.accept = '.json,application/json,text/plain,*/*';
+  inp.onchange = async () => {
+    const f = inp.files[0]; if (!f) return;
+    try { if (await importData(await f.text())) { location.hash = '#clients'; render(); } } catch (e) { toast(e.message); }
+  };
+  inp.click();
+}
+
+// Файл, присланный через «Поделиться → МПП Заказы» (сохраняет service worker)
+async function importShared() {
+  if (!('caches' in window)) return;
+  const c = await caches.open('mpp-inbox');
+  const r = await c.match('inbox');
+  if (!r) return;
+  await c.delete('inbox');
+  try { await importData(await r.text()); } catch (e) { toast(e.message); }
+}
+
+// Заказы → файл → «Поделиться» → чат с ботом в Telegram
+function ordersFile(list) {
+  const name = (S.agent && S.agent.login) || 'mpp';
+  const body = { format: 'mpp-orders', version: 1, login: S.agent && S.agent.login, name: S.agent && S.agent.name,
+    created: new Date().toISOString(), orders: list.map(o => {
+      const c = S.clients.get(o.client_id);
+      return { id: o.id, client_id: o.client_id, client_name: c ? c.name : '', doc_date: o.doc_date, ship_date: o.ship_date,
+        comment: o.comment, items: o.items.map(i => ({ product_id: i.product_id, name: (S.products.get(i.product_id) || {}).name || '', qty: i.qty, price: i.price })) };
+    }) };
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+  return new File([JSON.stringify(body)], `ZAKAZY_${name}_${stamp}.json`, { type: 'application/json' });
+}
+async function sendOrders() {
+  const list = [...S.orders.values()].filter(o => o.status === 'queued');
+  if (!list.length) { toast('Нет заказов к отправке'); return; }
+  const file = ordersFile(list);
+  let ok = false;
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: 'Заказы МПП', text: `Заказы: ${list.length}` });
+      ok = true;
+    } catch (e) {
+      if (e.name === 'AbortError') return;
+      toast('Не удалось открыть «Поделиться»: ' + e.message);
+    }
+  }
+  if (!ok) { // компьютер или старый браузер: скачать файл и отправить боту вручную
+    const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+    ok = confirm('Файл заказов сохранён. Отправьте его боту в Telegram. Отметить заказы как отправленные?');
+  }
+  if (!ok) return;
+  for (const o of list) { o.status = 'sent'; o.error = null; o.sentAt = Date.now(); await putOrder(o); }
+  toast(`Отправлено заказов: ${list.length}. Номера счетов придут с ответом бота и следующим файлом данных.`);
+  render();
+}
+
+async function resetAll() {
+  const unsent = [...S.orders.values()].filter(o => o.status === 'queued' || o.status === 'draft').length;
+  if (!confirm('Удалить с телефона все данные и заказы?' + (unsent ? ` Неотправленных заказов: ${unsent}.` : ''))) return;
+  const t = tx(STORES, 'readwrite'); STORES.forEach(s => t.objectStore(s).clear()); await done(t);
+  S.agent = null; await loadAll(); location.hash = '#welcome'; render();
+}
+
+// ---------- интерфейс ----------
+let toastT;
+function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => t.hidden = true, 3500); }
+function updateNet() {
+  const n = $('#net'); const q = [...S.orders.values()].filter(o => o.status === 'queued').length;
+  const parts = [];
+  if (S.agent && S.created) {
+    const age = (Date.now() - new Date(S.created)) / 36e5;
+    if (age > 12) parts.push(`Данные от ${fmtCreated(S.created)} — напишите боту «обновить»`);
+  }
+  if (q) parts.push(`Не отправлено заказов: ${q}`);
+  n.textContent = parts.join(' · '); n.hidden = !parts.length;
+}
+function setHeader(title, back) {
+  $('#title').textContent = title;
+  const b = $('#back'); b.hidden = !back; b.onclick = () => back === true ? history.back() : (location.hash = back);
+}
+function setTab(name) {
+  $('#tabs').hidden = false;
+  document.querySelectorAll('#tabs a').forEach(a => a.classList.toggle('on', a.dataset.tab === name));
+}
+const ui = { clientQ: '', prodQ: '', prodGrp: '', orderQ: '', orderGrp: '', onlyStock: false };
+const STATUS = { draft: 'Черновик', queued: 'Не отправлен', sent: 'Ждёт 1С', loaded: 'В 1С', error: 'Ошибка' };
+const badge = o => `<span class="badge ${o.status}">${STATUS[o.status] || o.status}${o.onec_number ? ' № ' + esc(o.onec_number) : ''}</span>`;
+const orderTotal = o => o.items.reduce((s, i) => s + i.qty * i.price, 0);
+
+function render() {
+  updateNet();
+  const v = $('#view'); const [route, arg] = location.hash.slice(1).split('/');
+  if (!S.agent) return viewWelcome(v);
+  if (route === 'import') { location.hash = '#clients'; importShared().then(render); return; }
+  $('#tabs').hidden = false;
+  const bar = document.querySelector('.bar'); if (bar) bar.remove();
+  switch (route) {
+    case 'client': return viewClient(v, decodeURIComponent(arg));
+    case 'order': return viewOrder(v, arg);
+    case 'cart': return viewCart(v, arg);
+    case 'products': return viewProducts(v);
+    case 'orders': return viewOrders(v);
+    case 'sync': return viewSync(v);
+    default: return viewClients(v);
+  }
+}
+
+function viewWelcome(v) {
+  setHeader('МПП Заказы'); $('#tabs').hidden = true;
+  v.innerHTML = `<div class="login card"><h2>Добро пожаловать</h2>
+    <p>Данные приходят от офиса файлом в Telegram.</p>
+    <ol style="padding-left:20px;line-height:1.5">
+      <li>Откройте бота компании в Telegram и отправьте: <b>/reg КОД</b> (6 цифр, код подключения даёт офис)</li>
+      <li>Бот пришлёт файл <b>MPP_…json</b>. Нажмите на него → «Поделиться» → <b>МПП Заказы</b>.</li>
+    </ol>
+    <p class="mut">Если «МПП Заказы» нет в списке «Поделиться» — сохраните файл и выберите его кнопкой ниже.</p>
+    <button class="btn" id="pick">Выбрать файл данных</button></div>`;
+  $('#pick').onclick = pickFile;
+}
+
+function viewClients(v) {
+  setHeader(S.agent ? S.agent.name || 'Клиенты' : 'Клиенты'); setTab('clients');
+  v.innerHTML = `<input class="search" id="q" placeholder="Поиск клиента, БИН, адрес" value="${esc(ui.clientQ)}"><div id="res"></div>`;
+  const draw = () => {
+    const q = ui.clientQ.toLowerCase();
+    let list = [...S.clients.values()];
+    if (q) list = list.filter(c => (c.name + ' ' + (c.bin || '') + ' ' + (c.address || '')).toLowerCase().includes(q));
+    list.sort((a, b) => a.name.localeCompare(b.name, 'ru', { numeric: true }));
+    $('#res').innerHTML = !S.clients.size ? `<div class="empty">Клиентов пока нет.<br>Нажмите ⟳ для обмена.</div>` :
+      !list.length ? '<div class="empty">Ничего не найдено</div>' :
+      `<div class="list">${list.slice(0, 300).map(c => `<a class="row" href="#client/${encodeURIComponent(c.id)}">
+        <div class="main"><div class="nm">${esc(c.name)}</div><div class="sub">${esc(c.address || c.bin || '')}</div></div>
+        ${c.debt ? `<div class="rt ${c.debt > 0 ? 'bad' : 'ok'}">${money(c.debt)}</div>` : ''}</a>`).join('')}</div>
+        ${list.length > 300 ? `<div class="more">Показано 300 из ${list.length}. Уточните поиск.</div>` : ''}`;
+  };
+  $('#q').oninput = e => { ui.clientQ = e.target.value; draw(); };
+  draw();
+}
+
+function viewClient(v, id) {
+  const c = S.clients.get(id);
+  if (!c) { location.hash = '#clients'; return; }
+  setHeader(c.name, '#clients'); setTab('clients');
+  const orders = [...S.orders.values()].filter(o => o.client_id === id).sort((a, b) => b.created - a.created);
+  const pt = S.price_types.get(c.price_type_id || (S.agent && S.agent.price_type_id));
+  v.innerHTML = `<div class="card"><h2>${esc(c.name)}</h2>
+    ${c.bin ? `<div class="kv"><span class="mut">БИН/ИИН</span><span>${esc(c.bin)}</span></div>` : ''}
+    ${c.address ? `<div class="kv"><span class="mut">Адрес</span><span>${esc(c.address)}</span></div>` : ''}
+    ${c.phone ? `<div class="kv"><span class="mut">Телефон</span><a href="tel:${esc(c.phone)}">${esc(c.phone)}</a></div>` : ''}
+    <div class="kv"><span class="mut">Долг</span><span class="${c.debt > 0 ? 'bad' : ''}">${money(c.debt)} ₸</span></div>
+    ${pt ? `<div class="kv"><span class="mut">Цены</span><span>${esc(pt.name)}</span></div>` : ''}
+    ${c.has_contract === false ? '<div class="bad" style="font-size:14px;margin-top:6px">Нет договора с покупателем: заказ не загрузится в 1С. Сообщите в офис.</div>' : ''}</div>
+    <button class="btn" id="new">+ Новый заказ</button>
+    ${orders.length ? `<div class="list">${orders.map(orderRow).join('')}</div>` : ''}`;
+  $('#new').onclick = async () => {
+    const o = { id: uuid(), client_id: id, doc_date: today(), ship_date: '', comment: '', items: [], status: 'draft', created: Date.now() };
+    await putOrder(o); location.hash = '#order/' + o.id;
+  };
+}
+function orderRow(o) {
+  const c = S.clients.get(o.client_id);
+  const href = o.status === 'draft' || o.status === 'queued' || o.status === 'error' ? `#order/${o.id}` : `#cart/${o.id}`;
+  return `<a class="row" href="${href}"><div class="main"><div class="nm">${esc(c ? c.name : 'Клиент удалён')}</div>
+    <div class="sub">${new Date(o.created).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' })} · ${o.items.length} поз. ${o.error ? '<span class="bad">· ' + esc(o.error) + '</span>' : ''}</div></div>
+    <div class="rt">${money(orderTotal(o))}<br>${badge(o)}</div></a>`;
+}
+
+function productList(filterQ, grp, onlyStock) {
+  const q = filterQ.toLowerCase().split(/\s+/).filter(Boolean);
+  let list = [...S.products.values()];
+  if (grp) list = list.filter(p => p.grp === grp);
+  if (onlyStock) list = list.filter(p => (S.stock.get(p.id) || 0) > 0);
+  if (q.length) list = list.filter(p => { const s = (p.name + ' ' + (p.sku || '')).toLowerCase(); return q.every(w => s.includes(w)); });
+  return list.sort((a, b) => a.name.localeCompare(b.name, 'ru', { numeric: true }));
+}
+function chips(sel) {
+  return `<div class="chips"><button class="chip ${!sel ? 'on' : ''}" data-g="">Все</button>${S.groups.map(g =>
+    `<button class="chip ${g === sel ? 'on' : ''}" data-g="${esc(g)}">${esc(g)}</button>`).join('')}</div>`;
+}
+
+function viewProducts(v) {
+  setHeader('Остатки' + (S.agent && S.warehouses.get(S.agent.warehouse_id) ? ': ' + S.warehouses.get(S.agent.warehouse_id).name : ''));
+  setTab('products');
+  v.innerHTML = `<input class="search" id="q" placeholder="Название или артикул" value="${esc(ui.prodQ)}">
+    <label class="mut" style="display:block;margin:0 0 8px"><input type="checkbox" id="os" ${ui.onlyStock ? 'checked' : ''}> только в наличии</label>
+    <div id="ch"></div><div id="res"></div>`;
+  const draw = () => {
+    $('#ch').innerHTML = chips(ui.prodGrp);
+    $('#ch').querySelectorAll('.chip').forEach(b => b.onclick = () => { ui.prodGrp = b.dataset.g; draw(); });
+    const list = productList(ui.prodQ, ui.prodGrp, ui.onlyStock);
+    $('#res').innerHTML = !list.length ? '<div class="empty">Нет товаров</div>' :
+      `<div class="list">${list.slice(0, 200).map(p => { const s = S.stock.get(p.id) || 0; return `<div class="row">
+        <div class="main"><div class="nm">${esc(p.name)}</div><div class="sub">${esc(p.sku || '')} · ${money(priceFor(p.id))} ₸</div></div>
+        <div class="rt ${s > 0 ? 'ok' : 'mut'}">${qfmt(s)} ${esc(p.unit || '')}</div></div>`; }).join('')}</div>
+        ${list.length > 200 ? `<div class="more">Показано 200 из ${list.length}. Уточните поиск.</div>` : ''}`;
+  };
+  $('#q').oninput = e => { ui.prodQ = e.target.value; draw(); };
+  $('#os').onchange = e => { ui.onlyStock = e.target.checked; draw(); };
+  draw();
+}
+
+function viewOrder(v, id) {
+  const o = S.orders.get(id);
+  if (!o) { location.hash = '#orders'; return; }
+  if (!['draft', 'queued', 'error'].includes(o.status)) { location.hash = '#cart/' + id; return; }
+  const c = S.clients.get(o.client_id);
+  setHeader('Заказ: ' + (c ? c.name : ''), '#client/' + encodeURIComponent(o.client_id)); setTab('clients');
+  v.innerHTML = `<input class="search" id="q" placeholder="Поиск товара" value="${esc(ui.orderQ)}">
+    <div id="ch"></div><div id="res"></div>`;
+  const bar = document.createElement('div'); bar.className = 'bar';
+  bar.innerHTML = `<div class="sum" id="sum"></div><a class="btn" href="#cart/${id}">Корзина</a>`;
+  document.body.appendChild(bar);
+  const sum = () => { $('#sum').textContent = `${o.items.length} поз. · ${money(orderTotal(o))} ₸`; };
+  let saveT;
+  const save = () => { clearTimeout(saveT); saveT = setTimeout(() => { if (o.status !== 'draft') o.status = 'draft'; putOrder(o); updateNet(); }, 300); };
+  const setQty = (pid, qty) => {
+    qty = Math.max(0, Math.round(qty * 1000) / 1000);
+    const i = o.items.findIndex(x => x.product_id === pid);
+    if (qty === 0) { if (i >= 0) o.items.splice(i, 1); }
+    else if (i >= 0) o.items[i].qty = qty;
+    else o.items.push({ product_id: pid, qty, price: priceFor(pid, c) });
+    sum(); save();
+    return qty;
+  };
+  const draw = () => {
+    $('#ch').innerHTML = chips(ui.orderGrp);
+    $('#ch').querySelectorAll('.chip').forEach(b => b.onclick = () => { ui.orderGrp = b.dataset.g; draw(); });
+    const list = productList(ui.orderQ, ui.orderGrp, false);
+    $('#res').innerHTML = !list.length ? '<div class="empty">Нет товаров</div>' :
+      `<div class="list">${list.slice(0, 150).map(p => {
+        const s = S.stock.get(p.id) || 0, it = o.items.find(x => x.product_id === p.id);
+        return `<div class="row ${it ? 'has' : ''}" data-id="${esc(p.id)}"><div class="main"><div class="nm">${esc(p.name)}</div>
+          <div class="sub">${money(priceFor(p.id, c))} ₸ · <span class="${s > 0 ? 'ok' : 'bad'}">ост. ${qfmt(s)}</span> ${esc(p.unit || '')}</div></div>
+          <div class="qty"><button data-d="-1">−</button><input inputmode="decimal" value="${it ? it.qty : ''}" placeholder="0"><button data-d="1">+</button></div></div>`;
+      }).join('')}</div>${list.length > 150 ? `<div class="more">Показано 150 из ${list.length}. Уточните поиск.</div>` : ''}`;
+    $('#res').querySelectorAll('.row').forEach(r => {
+      const pid = r.dataset.id, inp = r.querySelector('input');
+      const upd = q => { const n = setQty(pid, q); inp.value = n || ''; r.classList.toggle('has', n > 0); };
+      r.querySelectorAll('button').forEach(b => b.onclick = () => upd((parseFloat(inp.value.replace(',', '.')) || 0) + Number(b.dataset.d)));
+      inp.onchange = () => upd(parseFloat(inp.value.replace(',', '.')) || 0);
+      inp.onfocus = () => inp.select();
+    });
+  };
+  $('#q').oninput = e => { ui.orderQ = e.target.value; draw(); };
+  draw(); sum();
+}
+
+function viewCart(v, id) {
+  const o = S.orders.get(id);
+  if (!o) { location.hash = '#orders'; return; }
+  const c = S.clients.get(o.client_id);
+  const edit = ['draft', 'queued', 'error'].includes(o.status);
+  setHeader(edit ? 'Корзина' : 'Заказ', true); setTab('orders');
+  const rows = o.items.map(i => { const p = S.products.get(i.product_id); return `<div class="row"><div class="main">
+      <div class="nm">${esc(p ? p.name : 'Товар удалён')}</div><div class="sub">${qfmt(i.qty)} × ${money(i.price)}</div></div>
+      <div class="rt">${money(i.qty * i.price)}</div></div>`; }).join('');
+  v.innerHTML = `<div class="card"><h2>${esc(c ? c.name : '')}</h2>
+    <div class="kv"><span class="mut">Статус</span>${badge(o)}</div>
+    ${o.error ? `<div class="bad" style="font-size:14px">${esc(o.error)}</div>` : ''}
+    <div class="kv"><span class="mut">Сумма</span><b>${money(orderTotal(o))} ₸</b></div></div>
+    ${edit ? `<label class="f">Дата отгрузки</label><input class="f" type="date" id="sd" value="${esc(o.ship_date)}" min="${today()}">
+    <label class="f">Комментарий</label><textarea class="f" id="cm" rows="2">${esc(o.comment)}</textarea>` :
+    (o.comment ? `<div class="card">${esc(o.comment)}</div>` : '')}
+    <div class="list" style="margin-top:10px">${rows || '<div class="empty">Корзина пуста</div>'}</div>
+    ${edit ? `<a class="btn sec" href="#order/${o.id}">Изменить товары</a>
+      <button class="btn" id="send" ${o.items.length ? '' : 'disabled'}>Сохранить и отправить в офис</button>
+      <button class="btn sec" id="later" ${o.items.length ? '' : 'disabled'}>Сохранить, отправить позже</button>
+      <button class="btn danger" id="del">Удалить заказ</button>` :
+      `<button class="btn sec" id="copy">Повторить заказ</button>`}`;
+  if (edit) {
+    $('#sd').onchange = e => { o.ship_date = e.target.value; putOrder(o); };
+    $('#cm').onchange = e => { o.comment = e.target.value; putOrder(o); };
+    $('#send').onclick = async () => {
+      o.ship_date = $('#sd').value; o.comment = $('#cm').value; o.status = 'queued'; o.error = null;
+      S.orders.set(o.id, o);
+      location.hash = '#orders';
+      await sendOrders();          // откроет «Поделиться» → выбрать чат с ботом
+      await putOrder(o); render();
+    };
+    $('#later').onclick = async () => {
+      o.ship_date = $('#sd').value; o.comment = $('#cm').value; o.status = 'queued'; o.error = null;
+      await putOrder(o); toast('Заказ сохранён. Отправьте все заказы на вкладке «Заказы»'); location.hash = '#orders';
+    };
+    $('#del').onclick = async () => { if (confirm('Удалить заказ?')) { await delOrder(o.id); location.hash = '#orders'; } };
+  } else {
+    $('#copy').onclick = async () => {
+      const n = { id: uuid(), client_id: o.client_id, doc_date: today(), ship_date: '', comment: '', status: 'draft', created: Date.now(),
+        items: o.items.filter(i => S.products.has(i.product_id)).map(i => ({ product_id: i.product_id, qty: i.qty, price: priceFor(i.product_id, c) })) };
+      await putOrder(n); location.hash = '#cart/' + n.id;
+    };
+  }
+}
+
+function viewOrders(v) {
+  setHeader('Заказы'); setTab('orders');
+  const list = [...S.orders.values()].sort((a, b) => b.created - a.created);
+  const q = list.filter(o => o.status === 'queued').length;
+  v.innerHTML = (q ? `<button class="btn" id="sendAll">Отправить в офис (${q})</button>` : '')
+    + (list.length ? `<div class="list">${list.slice(0, 300).map(orderRow).join('')}</div>` : '<div class="empty">Заказов нет</div>');
+  if (q) $('#sendAll').onclick = sendOrders;
+}
+
+function viewSync(v) {
+  setHeader('Обмен'); setTab('sync');
+  const cnt = st => [...S.orders.values()].filter(o => o.status === st).length;
+  const wh = S.agent && S.warehouses.get(S.agent.warehouse_id);
+  v.innerHTML = `<div class="card"><h2>${esc(S.agent ? S.agent.name || S.agent.login : '')}</h2>
+    <div class="kv"><span class="mut">Данные на</span><span>${fmtCreated(S.created)}</span></div>
+    <div class="kv"><span class="mut">Склад</span><span>${esc(wh ? wh.name : 'все склады')}</span></div>
+    <div class="kv"><span class="mut">Клиентов</span><span>${S.clients.size}</span></div>
+    <div class="kv"><span class="mut">Товаров</span><span>${S.products.size}</span></div>
+    <div class="kv"><span class="mut">Не отправлено заказов</span><span>${cnt('queued')}</span></div>
+    <div class="kv"><span class="mut">Ждут 1С</span><span>${cnt('sent')}</span></div>
+    <div class="kv"><span class="mut">С ошибкой</span><span class="${cnt('error') ? 'bad' : ''}">${cnt('error')}</span></div></div>
+    <button class="btn" id="send" ${cnt('queued') ? '' : 'disabled'}>Отправить заказы в офис (${cnt('queued')})</button>
+    <button class="btn sec" id="pick">Загрузить файл данных</button>
+    <div class="card mut" style="font-size:14px">Свежие остатки: напишите боту в Telegram «<b>обновить</b>», откройте присланный файл → «Поделиться» → «МПП Заказы».</div>
+    <button class="btn danger" id="reset">Удалить данные с телефона</button>
+    <div class="more">Версия ${VERSION}</div>`;
+  $('#send').onclick = sendOrders;
+  $('#pick').onclick = pickFile;
+  $('#reset').onclick = resetAll;
+}
+
+// ---------- запуск ----------
+(async function start() {
+  await openDB();
+  S.agent = await kvGet('agent', null);
+  await loadAll();
+  $('#syncBtn').onclick = () => { location.hash = '#sync'; };
+  window.addEventListener('hashchange', render);
+  await importShared();                    // файл, присланный через «Поделиться»
+  if (!S.agent) location.hash = '#welcome';
+  else if (location.hash === '#import' || !location.hash) location.hash = '#clients';
+  render();
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') importShared().then(render); });
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+})();
