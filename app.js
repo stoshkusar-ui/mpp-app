@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '3.5.0';
+const VERSION = '4.0.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -118,7 +118,7 @@ async function importShared() {
 // Заказы → файл → «Поделиться» → чат с ботом в Telegram
 function ordersFile(list) {
   const name = (S.agent && S.agent.login) || 'mpp';
-  const body = { format: 'mpp-orders', version: 1, login: S.agent && S.agent.login, name: S.agent && S.agent.name,
+  const body = { format: 'mpp-orders', version: 1, login: S.agent && S.agent.login, name: S.agent && S.agent.name, key: S.agent && S.agent.key,
     created: new Date().toISOString(), orders: list.map(o => {
       const c = S.clients.get(o.client_id);
       return { id: o.id, client_id: o.client_id, client_name: c ? c.name : '', doc_date: o.doc_date, ship_date: o.ship_date,
@@ -127,9 +127,46 @@ function ordersFile(list) {
   const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   return new File([JSON.stringify(body)], `ZAKAZY_${name}_${stamp}.json`, { type: 'application/json' });
 }
+// Автоотправка: бот-почтальон кладёт файл заказов в канал офиса, 1С забирает его сама
+const postOK = () => !!(S.agent && S.agent.post && S.agent.post.token && S.agent.post.chat);
+async function postCall(method, form) {
+  const r = await fetch(`https://api.telegram.org/bot${S.agent.post.token}/${method}`, { method: 'POST', body: form });
+  const j = await r.json().catch(() => ({}));
+  if (!j.ok) throw new Error(j.description || ('HTTP ' + r.status));
+  return j.result;
+}
+let autoBusy = false;
+async function autoSend(list, quiet) {
+  if (autoBusy) return false;
+  autoBusy = true;
+  try {
+    const fd = new FormData();
+    fd.append('chat_id', S.agent.post.chat);
+    fd.append('caption', `mpp-orders ${S.agent.login} · ${S.agent.name || ''} · заказов: ${list.length}`);
+    fd.append('document', ordersFile(list));
+    await postCall('sendDocument', fd);
+    for (const o of list) { o.status = 'sent'; o.error = null; o.sentAt = Date.now(); await putOrder(o); }
+    if (!quiet) toast(`Отправлено в офис: ${list.length}. Ответ с номером счёта придёт от бота в Telegram.`);
+    return true;
+  } catch (e) {
+    if (!quiet) toast('Автоотправка не удалась: ' + e.message);
+    return false;
+  } finally { autoBusy = false; }
+}
+// Неотправленные заказы уходят сами, как только есть интернет
+async function flushQueue() {
+  if (!postOK() || !navigator.onLine) return;
+  const list = [...S.orders.values()].filter(o => o.status === 'queued');
+  if (list.length && await autoSend(list, true)) { toast(`Неотправленные заказы (${list.length}) ушли в офис`); render(); }
+}
 async function sendOrders() {
   const list = [...S.orders.values()].filter(o => o.status === 'queued');
   if (!list.length) { toast('Нет заказов к отправке'); return; }
+  if (postOK()) {
+    if (!navigator.onLine) { toast('Нет интернета. Заказ сохранён и уйдёт в офис сам, когда появится сеть.'); render(); return; }
+    if (await autoSend(list)) { render(); return; }
+    if (!confirm('Автоотправка не удалась. Отправить файл вручную через «Поделиться»?')) { render(); return; }
+  }
   const file = ordersFile(list);
   let ok = false;
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -149,6 +186,22 @@ async function sendOrders() {
   for (const o of list) { o.status = 'sent'; o.error = null; o.sentAt = Date.now(); await putOrder(o); }
   toast(`Заказов в файле: ${list.length}. В Telegram выберите чат с ботом и нажмите «Отправить». Бот ответит «Файл получен».`);
   render();
+}
+
+// Счёт на оплату (PDF) придёт от бота в Telegram
+async function requestInvoice(o) {
+  if (postOK() && navigator.onLine) {
+    try {
+      const fd = new FormData();
+      fd.append('chat_id', S.agent.post.chat);
+      fd.append('text', `/invoice ${o.id} ${S.agent.login} ${S.agent.key}`);
+      await postCall('sendMessage', fd);
+      toast('Запрос отправлен. Счёт в PDF придёт от бота в Telegram в течение минуты.');
+      return;
+    } catch (e) { /* пробуем через ссылку на бота */ }
+  }
+  if (S.agent && S.agent.bot) { location.href = `https://t.me/${S.agent.bot}?start=inv_${o.id}`; return; }
+  toast('Напишите боту в Telegram «счёт» — он пришлёт список счетов с кнопками.');
 }
 
 async function resetAll() {
@@ -399,9 +452,11 @@ function viewCart(v, id) {
       <button class="btn" id="send" ${o.items.length ? '' : 'disabled'}>Сохранить и отправить в офис</button>
       <button class="btn sec" id="later" ${o.items.length ? '' : 'disabled'}>Сохранить, отправить позже</button>
       <button class="btn danger" id="del">Удалить заказ</button>` :
-      (o.status === 'sent' ? `<div class="card mut" style="font-size:14px">Если в чате с ботом нет ответа «Файл получен…», значит файл не дошёл. Нажмите «Отправить ещё раз» и в Telegram выберите чат с ботом и нажмите «Отправить». Дубля в 1С не будет.</div>
-      <button class="btn" id="resend">Отправить ещё раз</button>` : '')
+      ((o.status === 'loaded' || o.status === 'sent') ? `<button class="btn" id="inv">Получить счёт на оплату</button>` : '')
+      + (o.status === 'sent' ? `<div class="card mut" style="font-size:14px">Если от бота нет ответа с номером счёта, нажмите «Отправить ещё раз». Дубля в 1С не будет.</div>
+      <button class="btn sec" id="resend">Отправить ещё раз</button>` : '')
       + `<button class="btn sec" id="copy">Повторить заказ</button>`}`;
+  if (!edit && (o.status === 'loaded' || o.status === 'sent')) $('#inv').onclick = () => requestInvoice(o);
   if (!edit && o.status === 'sent') $('#resend').onclick = async () => { o.status = 'queued'; await putOrder(o); location.hash = '#orders'; await sendOrders(); };
   if (edit) {
     $('#sd').onchange = e => { o.ship_date = e.target.value; putOrder(o); };
@@ -464,6 +519,7 @@ function viewSync(v) {
     <div class="kv"><span class="mut">Склад</span><span>${esc(wh ? wh.name : 'все склады')}</span></div>
     <div class="kv"><span class="mut">Клиентов</span><span>${S.clients.size}</span></div>
     <div class="kv"><span class="mut">Товаров</span><span>${S.products.size}</span></div>
+    <div class="kv"><span class="mut">Отправка заказов</span><span class="${postOK() ? 'ok' : ''}">${postOK() ? 'автоматически' : 'через «Поделиться»'}</span></div>
     <div class="kv"><span class="mut">Не отправлено заказов</span><span>${cnt('queued')}</span></div>
     <div class="kv"><span class="mut">Ждут 1С</span><span>${cnt('sent')}</span></div>
     <div class="kv"><span class="mut">С ошибкой</span><span class="${cnt('error') ? 'bad' : ''}">${cnt('error')}</span></div></div>
@@ -518,4 +574,6 @@ async function checkUpdate() {
     if (document.visibilityState === 'visible' && navigator.serviceWorker) navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => {});
   });
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  window.addEventListener('online', flushQueue);
+  setTimeout(flushQueue, 1500);
 })();
