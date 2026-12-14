@@ -1,5 +1,5 @@
 // Офлайн-кэш приложения + приём файла через «Поделиться → МПП Заказы»
-const CACHE = 'mpp-v4.3.0';
+const CACHE = 'mpp-v4.4.0';
 const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' }))))); self.skipWaiting(); });
 self.addEventListener('activate', e => {

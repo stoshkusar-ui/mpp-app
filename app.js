@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '4.3.0';
+const VERSION = '4.4.0';
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
@@ -184,13 +184,49 @@ async function autoSend(list, quiet) {
     fd.append('document', ordersFile(list));
     await postCall('sendDocument', fd);
     for (const o of list) { o.status = 'sent'; o.error = null; o.sentAt = Date.now(); await putOrder(o); }
-    if (!quiet) toast(`Отправлено в офис: ${list.length}. Ответ с номером счёта придёт от бота в Telegram.`);
+    if (!quiet) toast(`Отправлено в офис: ${list.length}. Статус обновится сам примерно через минуту.`);
+    setTimeout(pollStatuses, 40000); setTimeout(pollStatuses, 75000); setTimeout(pollStatuses, 120000);
     return true;
   } catch (e) {
     if (!quiet) toast('Автоотправка не удалась: ' + e.message);
     return false;
   } finally { autoBusy = false; }
 }
+// Статусы заказов из канала офиса: 1С публикует «#st {json}», почтальон их видит.
+// Читаем без подтверждения (offset не передаём), чтобы статусы видели все телефоны; старые чистит 1С.
+let stBusy = false;
+async function pollStatuses() {
+  if (stBusy || !postOK() || !navigator.onLine) return;
+  if (![...S.orders.values()].some(o => o.status === 'sent')) return;
+  stBusy = true;
+  try {
+    const u = `https://api.telegram.org/bot${S.agent.post.token}/getUpdates?timeout=0&limit=100&allowed_updates=${encodeURIComponent('["channel_post"]')}`;
+    const j = await (await fetch(u, { cache: 'no-store' })).json();
+    if (!j.ok) return;
+    let changed = 0, loaded = [];
+    for (const up of j.result) {
+      const t = up.channel_post && up.channel_post.text;
+      if (!t || !t.startsWith('#st ')) continue;
+      let d; try { d = JSON.parse(t.slice(4)); } catch (e) { continue; }
+      if (!d || String(d.l) !== String(S.agent.login) || !Array.isArray(d.o)) continue;
+      for (const x of d.o) {
+        const o = S.orders.get(x.id);
+        if (!o || o.status === 'loaded' && x.status !== 'loaded') continue;
+        if (o.status !== x.status || (o.onec_number || '') !== (x.n || '')) {
+          o.status = x.status; o.onec_number = x.n || ''; o.error = x.e || null;
+          await putOrder(o); changed++;
+          if (x.status === 'loaded') loaded.push(x.n);
+        }
+      }
+    }
+    if (changed) {
+      toast(loaded.length ? `В 1С создан счёт № ${loaded.join(', ')}` : 'Статусы заказов обновлены');
+      const r = location.hash.slice(1).split('/')[0];
+      if (['orders', 'cart', 'client', 'sync'].includes(r)) render();
+    }
+  } catch (e) { /* нет сети — попробуем позже */ } finally { stBusy = false; }
+}
+
 // Неотправленные заказы уходят сами, как только есть интернет
 async function flushQueue() {
   if (!postOK() || !navigator.onLine) return;
@@ -638,6 +674,9 @@ async function checkUpdate() {
     });
   }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
-  window.addEventListener('online', flushQueue);
+  window.addEventListener('online', () => { flushQueue(); pollStatuses(); });
   setTimeout(flushQueue, 1500);
+  setTimeout(pollStatuses, 2500);
+  setInterval(() => { if (document.visibilityState === 'visible') pollStatuses(); }, 60000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pollStatuses(); });
 })();
