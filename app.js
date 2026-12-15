@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.0.2';
+const VERSION = '5.1.0';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -201,16 +201,23 @@ async function autoSend(list, quiet) {
 // Читаем без подтверждения (offset не передаём), чтобы статусы видели все телефоны; старые чистит 1С.
 let stBusy = false;
 async function pollStatuses() {
-  if (stBusy || !postOK() || !navigator.onLine) return;
-  if (![...S.orders.values()].some(o => o.status === 'sent') && !S.newClients.some(n => n.status === 'sent')) return;
+  if (stBusy || !postOK() || !navigator.onLine || DEMO) return;
   stBusy = true;
   try {
     const u = `https://api.telegram.org/bot${S.agent.post.token}/getUpdates?timeout=0&limit=100&allowed_updates=${encodeURIComponent('["channel_post"]')}`;
     const j = await (await fetch(u, { cache: 'no-store' })).json();
     if (!j.ok) return;
-    let changed = 0, loaded = [];
+    let changed = 0, loaded = [], df = null;
     for (const up of j.result) {
-      const t = up.channel_post && up.channel_post.text;
+      const cp = up.channel_post;
+      // файл данных для этого МПП: «#df ЛОГИН СОЗДАН» + zip (берём самый свежий)
+      const cap = cp && cp.caption;
+      if (cap && cap.startsWith('#df ') && cp.document) {
+        const [, l, c] = cap.split(' ');
+        if (String(l) === String(S.agent.login) && (!df || c > df.created)) df = { created: c, file_id: cp.document.file_id };
+        continue;
+      }
+      const t = cp && cp.text;
       if (t && t.startsWith('#ncr ')) { if (await applyNewClientResult(t.slice(5))) changed++; continue; }
       if (!t || !t.startsWith('#st ')) continue;
       let d; try { d = JSON.parse(t.slice(4)); } catch (e) { continue; }
@@ -230,7 +237,76 @@ async function pollStatuses() {
       const r = location.hash.slice(1).split('/')[0];
       if (['orders', 'cart', 'client', 'clients', 'sync', ''].includes(r)) render();
     }
+    if (df && df.created > (S.created || '')) pendingData = df;
+    else if (!df || df.created <= (S.created || '')) await requestDataIfOld();
+    await applyPendingData();
   } catch (e) { /* нет сети — попробуем позже */ } finally { stBusy = false; }
+}
+
+// ---------- автозагрузка данных из канала офиса ----------
+// 1С кладёт в канал zip с данными МПП, зашифрованный его личным ключом; приложение скачивает и загружает само.
+let pendingData = null, dataBusy = false;
+const EDIT_ROUTES = ['order', 'cart', 'newclient'];
+function loadZipLib() {
+  if (window.zip) return Promise.resolve(window.zip);
+  return new Promise((res, rej) => {
+    const sc = document.createElement('script'); sc.src = 'zip.min.js';
+    sc.onload = () => res(window.zip); sc.onerror = () => rej(new Error('не загрузилась библиотека zip'));
+    document.head.appendChild(sc);
+  });
+}
+async function applyPendingData() {
+  if (!pendingData || dataBusy) return;
+  const route = location.hash.slice(1).split('/')[0];
+  if (EDIT_ROUTES.includes(route)) return;          // МПП оформляет заказ — загрузим, когда выйдет с экрана
+  dataBusy = true;
+  const df = pendingData;
+  try {
+    const f = await postCall('getFile', (() => { const fd = new FormData(); fd.append('file_id', df.file_id); return fd; })());
+    const r = await fetch(`https://api.telegram.org/file/bot${S.agent.post.token}/${f.file_path}`, { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const zip = await loadZipLib();
+    zip.configure({ useWebWorkers: false });
+    const reader = new zip.ZipReader(new zip.Uint8ArrayReader(new Uint8Array(await r.arrayBuffer())));
+    const entries = await reader.getEntries();
+    const text = await entries[0].getData(new zip.TextWriter(), { password: S.agent.key });
+    await reader.close();
+    if (EDIT_ROUTES.includes(location.hash.slice(1).split('/')[0])) return;   // пока качали, начали заказ
+    if (await importData(text, true)) {
+      pendingData = null;
+      toast(`Данные обновлены: остатки и цены на ${fmtCreated(S.created)}`);
+      render();
+    }
+  } catch (e) {
+    if (/password/i.test(e.message)) pendingData = null;   // не наш ключ — не пытаемся снова
+  } finally { dataBusy = false; }
+}
+// Данные старше часа и свежих в канале нет — просим 1С прислать (не чаще раза в 30 минут)
+async function requestDataIfOld() {
+  if (!S.created || !S.agent.key) return;
+  const age = Date.now() - new Date(S.created).getTime();
+  const last = await kvGet('dataRequested', 0);
+  if (age < 60 * 60000 || Date.now() - last < 30 * 60000) return;
+  await kvSet('dataRequested', Date.now());
+  const fd = new FormData();
+  fd.append('chat_id', S.agent.post.chat);
+  fd.append('text', `#rq ${S.agent.login} ${S.agent.key}`);
+  fd.append('disable_notification', 'true');
+  try { await postCall('sendMessage', fd); setTimeout(pollStatuses, 60000); setTimeout(pollStatuses, 120000); } catch (e) { /* позже */ }
+}
+async function requestDataNow() {
+  if (!postOK()) { toast('Нет связи с офисом: загрузите файл данных от бота один раз.'); return; }
+  await kvSet('dataRequested', 0);
+  const fd = new FormData();
+  fd.append('chat_id', S.agent.post.chat);
+  fd.append('text', `#rq ${S.agent.login} ${S.agent.key}`);
+  fd.append('disable_notification', 'true');
+  try {
+    await postCall('sendMessage', fd);
+    await kvSet('dataRequested', Date.now());
+    toast('Запросил свежие данные у 1С — загрузятся сами через 1–2 минуты');
+    [30000, 60000, 100000, 150000].forEach(t => setTimeout(pollStatuses, t));
+  } catch (e) { toast('Не удалось: ' + e.message); }
 }
 
 // Неотправленные заказы уходят сами, как только есть интернет
@@ -632,6 +708,7 @@ function viewSync(v) {
   const wh = S.agent && S.warehouses.get(S.agent.warehouse_id);
   v.innerHTML = `<div class="card"><h2>${esc(S.agent ? S.agent.name || S.agent.login : '')}</h2>
     <div class="kv"><span class="mut">Данные на</span><span>${fmtCreated(S.created)}</span></div>
+    <div class="kv"><span class="mut">Обновление данных</span><span class="${postOK() ? 'ok' : ''}">${postOK() ? 'автоматически' : 'файлом от бота'}</span></div>
     <div class="kv"><span class="mut">Склад</span><span>${esc(wh ? wh.name : 'все склады')}</span></div>
     <div class="kv"><span class="mut">Клиентов</span><span>${S.clients.size}</span></div>
     <div class="kv"><span class="mut">Товаров</span><span>${S.products.size}</span></div>
@@ -640,8 +717,11 @@ function viewSync(v) {
     <div class="kv"><span class="mut">Ждут 1С</span><span>${cnt('sent')}</span></div>
     <div class="kv"><span class="mut">С ошибкой</span><span class="${cnt('error') ? 'bad' : ''}">${cnt('error')}</span></div></div>
     <button class="btn" id="send" ${cnt('queued') ? '' : 'disabled'}>Отправить заказы в офис (${cnt('queued')})</button>
+    ${postOK() ? '<button class="btn sec" id="refreshNow">Обновить данные сейчас</button>' : ''}
     <button class="btn sec" id="pick">Загрузить файл данных</button>
-    <div class="card mut" style="font-size:14px">Свежие остатки: напишите боту в Telegram «<b>обновить</b>», откройте присланный файл → «Поделиться» → «МПП Заказы».</div>
+    <div class="card mut" style="font-size:14px">${postOK()
+      ? 'Остатки и цены обновляются сами: каждый час в рабочее время и при открытии приложения, если данные старше часа. Ничего нажимать не нужно.'
+      : 'Свежие остатки: напишите боту в Telegram «<b>обновить</b>», откройте присланный файл → «Поделиться» → «МПП Заказы».'}</div>
     <button class="btn danger" id="reset">Удалить данные с телефона</button>
     <button class="btn sec" id="upd">Проверить обновление приложения</button>
     ${DEMO ? `<button class="btn sec" id="boss">Сводка руководителя (пример)</button>
@@ -653,6 +733,7 @@ function viewSync(v) {
   if (DEMO) { $('#boss').onclick = () => { location.hash = '#boss'; }; $('#demoExit').onclick = exitDemo; $('#demoReset').onclick = demoRestart; }
   else if (BOSS) $('#demo').onclick = enterDemo;
   $('#send').onclick = sendOrders;
+  if ($('#refreshNow')) $('#refreshNow').onclick = requestDataNow;
   $('#pick').onclick = pickFile;
   $('#reset').onclick = resetAll;
 }
@@ -897,6 +978,7 @@ function demoData() {
   }
   $('#syncBtn').onclick = () => { location.hash = '#sync'; };
   window.addEventListener('hashchange', render);
+  window.addEventListener('hashchange', () => { if (pendingData) setTimeout(applyPendingData, 300); });
   if (!S.agent) { if (location.hash !== '#welcome') location.hash = '#welcome'; }
   else if (location.hash === '#import' || location.hash === '#welcome' || !location.hash) history.replaceState(null, '', '#clients');
   render();
