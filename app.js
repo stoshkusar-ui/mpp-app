@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.2.1';
+const VERSION = '5.3.0';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -50,6 +50,7 @@ async function loadCore() {
   const kv = new Map(d.kv.map(x => [x.k, x.v]));
   S.agent = kv.get('agent') || null; S.lastSync = kv.get('lastSync') || 0; S.created = kv.get('created') || '';
   S.newClients = kv.get('newClients') || [];
+  S.boss = kv.get('boss') || null;
   for (const n of ['warehouses', 'price_types', 'clients', 'orders', 'folders']) S[n] = new Map(d[n].map(x => [x.id, x]));
 }
 // Этап 2 (в фоне): товары, цены, остатки
@@ -91,6 +92,7 @@ const DATA_STORES = ['warehouses', 'price_types', 'clients', 'products', 'prices
 async function importData(text, quiet) {
   let d;
   try { d = JSON.parse(text); } catch (e) { throw new Error('Это не файл данных МПП'); }
+  if (d && d.format === 'mpp-boss' && d.agent && Array.isArray(d.orders)) return importBoss(d, quiet);
   if (!d || d.format !== 'mpp-data' || !d.tables || !d.agent) throw new Error('Это не файл данных МПП');
   if (S.agent && S.agent.login && S.agent.login.toLowerCase() !== String(d.agent.login).toLowerCase()) {
     const unsent = [...S.orders.values()].filter(o => o.status === 'queued' || o.status === 'draft').length;
@@ -122,6 +124,23 @@ async function importData(text, quiet) {
   S.agent = d.agent;
   await loadAll();
   if (!quiet) toast(`Данные на ${fmtCreated(d.created)} загружены: ${S.clients.size} клиентов, ${S.products.size} товаров` + (changed ? `, статусов заказов: ${changed}` : ''));
+  return true;
+}
+// Файл руководителя: заказы всех МПП и их состояние
+async function importBoss(d, quiet) {
+  if (S.agent && S.agent.login !== 'boss') {
+    if (!confirm('Это файл руководителя. Заменить данные МПП на этом телефоне режимом руководителя?')) return false;
+    const t0 = tx(STORES, 'readwrite'); STORES.forEach(s => t0.objectStore(s).clear()); await done(t0);
+  }
+  const prev = await kvGet('created', '');
+  if (prev && S.agent && S.agent.login === 'boss' && d.created < prev && !quiet && !confirm('Этот файл старее уже загруженного. Всё равно загрузить?')) return false;
+  const t = tx(['kv'], 'readwrite'); const kv = t.objectStore('kv');
+  kv.put({ k: 'agent', v: d.agent }); kv.put({ k: 'created', v: d.created }); kv.put({ k: 'boss', v: d }); kv.put({ k: 'lastSync', v: Date.now() });
+  await done(t);
+  try { localStorage.setItem('mpp_boss', '1'); } catch (e) {}
+  S.agent = d.agent; S.boss = d; S.created = d.created; catalogReady = true;
+  if (!quiet) toast(`Режим руководителя: заказы на ${fmtCreated(d.created)} (${d.orders.length} счетов за 7 дней)`);
+  if (location.hash === '#welcome' || location.hash === '#import' || location.hash === '#clients') history.replaceState(null, '', '#border');
   return true;
 }
 const fmtCreated = c => c ? new Date(c).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
@@ -275,7 +294,7 @@ async function applyPendingData() {
     if (EDIT_ROUTES.includes(location.hash.slice(1).split('/')[0])) return;   // пока качали, начали заказ
     if (await importData(text, true)) {
       pendingData = null;
-      toast(`Данные обновлены: остатки и цены на ${fmtCreated(S.created)}`);
+      toast(S.agent.role === 'boss' ? `Заказы МПП обновлены на ${fmtCreated(S.created)}` : `Данные обновлены: остатки и цены на ${fmtCreated(S.created)}`);
       render();
     }
   } catch (e) {
@@ -288,7 +307,8 @@ async function requestDataIfOld() {
   if (!S.created || !S.agent.key) return;
   const age = Date.now() - new Date(S.created).getTime();
   const last = await kvGet('dataRequested', 0);
-  if (age < 60 * 60000 || Date.now() - last < 30 * 60000) return;
+  const boss = S.agent.role === 'boss';
+  if (age < (boss ? 15 : 60) * 60000 || Date.now() - last < (boss ? 10 : 30) * 60000) return;
   await kvSet('dataRequested', Date.now());
   const fd = new FormData();
   fd.append('chat_id', S.agent.post.chat);
@@ -306,7 +326,7 @@ async function reportError(msg) {
 }
 let hbBusy = false;
 async function sendHeartbeat(urgent) {
-  if (hbBusy || DEMO || !postOK() || !navigator.onLine || !S.agent.key) return;
+  if (hbBusy || DEMO || !postOK() || !navigator.onLine || !S.agent.key || S.agent.role === 'boss') return;
   const last = await kvGet('hbAt', 0);
   if (Date.now() - last < (urgent ? 2 * 60000 : 30 * 60000)) return;
   hbBusy = true;
@@ -433,6 +453,7 @@ function render() {
   const v = $('#view'); const [route, arg] = location.hash.slice(1).split('/');
   if (route === 'demo') { if (!DEMO && enterDemo()) return; history.replaceState(null, '', S.agent ? '#clients' : '#welcome'); return render(); }
   if (!S.agent) return viewWelcome(v);
+  if (isBoss()) return renderBoss(v, route, arg);
   if (route === 'import') { history.replaceState(null, '', '#clients'); checkInbox(); return render(); }
   $('#tabs').hidden = false;
   const bar = document.querySelector('.bar'); if (bar) bar.remove();
@@ -454,6 +475,126 @@ function render() {
     case 'boss': return viewBossDemo(v);
     default: return viewClients(v);
   }
+}
+
+// ---------- РЕЖИМ РУКОВОДИТЕЛЯ ----------
+const isBoss = () => !!(S.agent && S.agent.role === 'boss' && !DEMO && S.boss);
+const bf = { period: 'today', only: 'all', mpp: '', q: '' };
+let bossTabs = false;
+function renderBoss(v, route, arg) {
+  if (!bossTabs) {
+    $('#tabs').innerHTML = `<a href="#border" data-tab="border"><span>🧾</span>Заказы</a><a href="#bmpp" data-tab="bmpp"><span>👥</span>МПП</a><a href="#sync" data-tab="sync"><span>⚙</span>Обмен</a>`;
+    bossTabs = true;
+  }
+  $('#tabs').hidden = false;
+  const bar = document.querySelector('.bar'); if (bar) bar.remove();
+  if (route === 'bo') return viewBossOrder(v, arg);
+  if (route === 'bmpp') return viewBossMpps(v);
+  if (route === 'sync') return viewBossSync(v);
+  if (route !== 'border') history.replaceState(null, '', '#border');
+  return viewBossOrders(v);
+}
+const shortName = n => String(n || '').replace(/\s+(МПП|КАМ)\b.*$/i, '').split(/\s+/).slice(0, 2).join(' ');
+const mppById = id => (S.boss.mpps || []).find(m => m.id === id) || { name: 'МПП', color: '⚪' };
+const isoDay = iso => String(iso || '').slice(0, 10);
+const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const fmtIso = iso => iso ? `${iso.slice(8, 10)}.${iso.slice(5, 7)} ${iso.slice(11, 16)}` : '';
+const payCls = p => /^оплачен$/i.test(p) ? 'loaded' : /частично/i.test(p) ? 'queued' : /отмен/i.test(p) ? 'draft' : p ? 'error' : 'draft';
+const shipCls = p => /^отгружен$/i.test(p) ? 'loaded' : /частично/i.test(p) ? 'queued' : p ? 'sent' : 'draft';
+function bossFiltered() {
+  const t = todayIso(), q = bf.q.trim().toLowerCase();
+  return S.boss.orders.filter(o => {
+    const cancelled = /отмен/i.test(o.pay);
+    if (bf.only === 'cancel') { if (!cancelled) return false; } else if (cancelled) return false;
+    if (bf.period === 'today' && isoDay(o.d) !== t) return false;
+    if (bf.mpp && o.m !== bf.mpp) return false;
+    if (bf.only === 'noship' && /^отгружен$/i.test(o.ship)) return false;
+    if (bf.only === 'nopay' && /^оплачен$/i.test(o.pay)) return false;
+    if (bf.only === 'app' && !o.app) return false;
+    if (q && !(o.c.toLowerCase().includes(q) || String(o.n).includes(q))) return false;
+    return true;
+  });
+}
+function bossRow(o) {
+  return `<a class="row" href="#bo/${o.id}"><div class="main"><div class="nm">${o.app ? '📱 ' : ''}${esc(o.c)}</div>
+    <div class="sub">№ ${esc(o.n)} · ${fmtIso(o.d)} · ${esc(shortName(mppById(o.m).name))}</div>
+    <div class="sub"><span class="badge ${payCls(o.pay)}">${esc(o.pay || 'новый')}</span> <span class="badge ${shipCls(o.ship)}">${esc(o.ship || 'не отгружен')}</span></div></div>
+    <div class="rt"><b>${money(Math.round(o.s || 0))} ₸</b></div></a>`;
+}
+function viewBossOrders(v) {
+  setHeader('Заказы МПП'); setTab('border');
+  const chip = (k, val, txt) => `<button class="chip ${bf[k] === val ? 'on' : ''}" data-k="${k}" data-v="${val}">${txt}</button>`;
+  v.innerHTML = `<div class="chips">${chip('period', 'today', 'Сегодня')}${chip('period', 'week', '7 дней')}
+      ${chip('only', 'all', 'Все')}${chip('only', 'noship', 'Не отгружено')}${chip('only', 'nopay', 'Не оплачено')}${chip('only', 'app', '📱 Из приложения')}${chip('only', 'cancel', 'Отменённые')}</div>
+    <select class="f" id="bmpp" style="margin-bottom:8px"><option value="">Все МПП</option>${S.boss.mpps.map(m => `<option value="${m.id}" ${bf.mpp === m.id ? 'selected' : ''}>${m.color} ${esc(m.name)}</option>`).join('')}</select>
+    <input class="search" id="bq" placeholder="Поиск: клиент или № счёта" value="${esc(bf.q)}">
+    <div id="blist"></div>
+    <div class="more">Данные из 1С на ${fmtCreated(S.created)} · обновляются сами</div>`;
+  const draw = () => {
+    const list = bossFiltered(), sum = list.reduce((a, o) => a + (o.s || 0), 0);
+    const noship = list.filter(o => !/^отгружен$/i.test(o.ship)).length, nopay = list.filter(o => !/^оплачен$/i.test(o.pay)).length;
+    $('#blist').innerHTML = `<div class="card"><div class="kv"><span class="mut">Счетов</span><b>${list.length}</b></div>
+      <div class="kv"><span class="mut">Сумма</span><b>${money(Math.round(sum || 0))} ₸</b></div>
+      <div class="kv"><span class="mut">Не отгружено / не оплачено</span><span>${noship} / ${nopay}</span></div></div>`
+      + (list.length ? `<div class="list">${list.slice(0, 400).map(bossRow).join('')}</div>` : '<div class="empty">Нет заказов по выбранным условиям</div>');
+  };
+  draw();
+  v.querySelectorAll('.chip').forEach(b => b.onclick = () => { bf[b.dataset.k] = b.dataset.v; render(); });
+  $('#bmpp').onchange = e => { bf.mpp = e.target.value; draw(); };
+  $('#bq').oninput = e => { bf.q = e.target.value; draw(); };
+}
+function viewBossOrder(v, id) {
+  const o = S.boss.orders.find(x => x.id === id);
+  setHeader(o ? 'Счёт № ' + o.n : 'Счёт', '#border'); setTab('border');
+  if (!o) { v.innerHTML = '<div class="empty">Счёт не найден (данные обновились)</div>'; return; }
+  const m = mppById(o.m);
+  v.innerHTML = `<div class="card"><h2>${o.app ? '📱 ' : ''}${esc(o.c)}</h2>
+    <div class="kv"><span class="mut">Счёт</span><span>№ ${esc(o.n)} от ${fmtIso(o.d)}</span></div>
+    <div class="kv"><span class="mut">МПП</span><span>${m.color} ${esc(m.name)}</span></div>
+    <div class="kv"><span class="mut">Тип цен</span><span>${esc(o.pt || '—')}</span></div>
+    <div class="kv"><span class="mut">Оплата</span><span class="badge ${payCls(o.pay)}">${esc(o.pay || 'новый')}</span></div>
+    <div class="kv"><span class="mut">Отгрузка</span><span class="badge ${shipCls(o.ship)}">${esc(o.ship || 'не отгружен')}</span></div>
+    <div class="kv"><span class="mut">Источник</span><span>${o.app ? 'приложение МПП' : 'создан в 1С'}</span></div></div>
+    <div class="card" style="overflow-x:auto"><table class="invt"><tr><th>Товар</th><th>Кол.</th><th>Цена</th><th>Сумма</th></tr>
+    ${(o.items || []).map(i => `<tr><td>${esc(i[0])}</td><td>${i[1]}</td><td>${money(Math.round(i[2] || 0))}</td><td>${money(Math.round(i[3] || 0))}</td></tr>`).join('')}</table>
+    <div class="kv"><b>Итого</b><b>${money(Math.round(o.s || 0))} ₸</b></div></div>`;
+}
+function viewBossMpps(v) {
+  setHeader('МПП: статус работы'); setTab('bmpp');
+  const t = todayIso();
+  v.innerHTML = `<div class="list">${S.boss.mpps.map(m => {
+    const mine = S.boss.orders.filter(o => o.m === m.id && !/отмен/i.test(o.pay));
+    const today = mine.filter(o => isoDay(o.d) === t);
+    const sumT = today.reduce((a, o) => a + (o.s || 0), 0), sumW = mine.reduce((a, o) => a + (o.s || 0), 0);
+    return `<a class="row" href="#border" data-m="${m.id}"><div class="main"><div class="nm">${m.color} ${esc(m.name)}</div>
+      <div class="sub">сегодня: ${today.length} сч. · ${money(Math.round(sumT || 0))} ₸ · 7 дней: ${money(Math.round(sumW || 0))} ₸</div>
+      ${m.status ? `<div class="sub" style="white-space:pre-line">${esc(m.status)}</div>` : ''}</div></a>`;
+  }).join('')}</div>
+  <div class="more">🟢 в порядке · 🟡 внимание · 🔴 сбой · ⚪ не подключён<br>Состояние на ${fmtCreated(S.created)}</div>`;
+  v.querySelectorAll('a[data-m]').forEach(a => a.onclick = () => { bf.mpp = a.dataset.m; bf.period = 'today'; bf.only = 'all'; });
+}
+function viewBossSync(v) {
+  setHeader('Обмен'); setTab('sync');
+  v.innerHTML = `<div class="card"><h2>Руководитель</h2>
+    <div class="kv"><span class="mut">Данные из 1С на</span><span>${fmtCreated(S.created)}</span></div>
+    <div class="kv"><span class="mut">Счетов за 7 дней</span><span>${S.boss.orders.length}</span></div>
+    <div class="kv"><span class="mut">Обновление</span><span class="${postOK() ? 'ok' : ''}">${postOK() ? 'автоматически' : 'файлом от бота'}</span></div></div>
+    ${postOK() ? '<button class="btn" id="refreshNow">Обновить сейчас</button>' : ''}
+    <button class="btn sec" id="demo">Демо-режим для презентации</button>
+    <button class="btn sec" id="pick">Загрузить файл данных</button>
+    <div class="card mut" style="font-size:14px">Заказы всех МПП обновляются сами: каждые 10 минут в рабочее время и при открытии приложения. Сводка, статус и сообщения о сбоях — в Telegram-боте.</div>
+    <button class="btn danger" id="reset">Удалить данные с телефона</button>
+    <button class="btn sec" id="upd">Проверить обновление приложения</button>
+    <div class="more" id="ver">Версия ${VERSION} · режим руководителя</div>`;
+  if ($('#refreshNow')) $('#refreshNow').onclick = requestDataNow;
+  $('#demo').onclick = enterDemo;
+  $('#pick').onclick = pickFile;
+  $('#upd').onclick = checkUpdate;
+  $('#reset').onclick = async () => {
+    if (!confirm('Удалить данные руководителя с телефона?')) return;
+    const t = tx(STORES, 'readwrite'); STORES.forEach(s => t.objectStore(s).clear()); await done(t);
+    location.hash = '#welcome'; location.reload();
+  };
 }
 
 function viewWelcome(v) {
