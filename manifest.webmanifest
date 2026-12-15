@@ -1,6 +1,6 @@
 {
   "name": "МПП Заказы",
-  "short_name": "МПП",
+  "short_name": "МПП Заказы",
   "start_url": "./#clients",
   "scope": "./",
   "display": "standalone",
@@ -20,11 +20,6 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
-    },
-    {
-      "src": "icons/icon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml"
     }
   ],
   "share_target": {

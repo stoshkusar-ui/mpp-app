@@ -1,7 +1,9 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.0.1';
+const VERSION = '5.0.2';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
+// Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
+const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
 const DEMO = (() => { try { return localStorage.getItem('mpp_demo') === '1'; } catch (e) { return false; } })();
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -355,8 +357,10 @@ function viewWelcome(v) {
       <li>Бот пришлёт файл <b>MPP_…json</b>. Нажмите на него → «Поделиться» → <b>МПП Заказы</b>.</li>
     </ol>
     <p class="mut">Если «МПП Заказы» нет в списке «Поделиться» — сохраните файл и выберите его кнопкой ниже.</p>
-    <button class="btn" id="pick">Выбрать файл данных</button></div>`;
+    <button class="btn" id="pick">Выбрать файл данных</button>
+    ${BOSS ? '<button class="btn sec" id="demo">Демо-режим для презентации</button>' : ''}</div>`;
   $('#pick').onclick = pickFile;
+  if (BOSS) $('#demo').onclick = enterDemo;
 }
 
 function viewClients(v) {
@@ -642,10 +646,12 @@ function viewSync(v) {
     <button class="btn sec" id="upd">Проверить обновление приложения</button>
     ${DEMO ? `<button class="btn sec" id="boss">Сводка руководителя (пример)</button>
       <button class="btn sec" id="demoReset">Начать презентацию заново</button>
-      <button class="btn" id="demoExit">Выйти из демо-режима</button>` : ''}
+      <button class="btn" id="demoExit">Выйти из демо-режима</button>`
+      : BOSS ? `<button class="btn sec" id="demo">Демо-режим для презентации</button>` : ''}
     <div class="more">Версия ${VERSION}${DEMO ? ' · ДЕМО' : ''}</div>`;
   $('#upd').onclick = checkUpdate;
   if (DEMO) { $('#boss').onclick = () => { location.hash = '#boss'; }; $('#demoExit').onclick = exitDemo; $('#demoReset').onclick = demoRestart; }
+  else if (BOSS) $('#demo').onclick = enterDemo;
   $('#send').onclick = sendOrders;
   $('#pick').onclick = pickFile;
   $('#reset').onclick = resetAll;
@@ -770,7 +776,7 @@ async function applyNewClientResult(json) {
 // ---------- ДЕМО-РЕЖИМ ----------
 function enterDemo() {
   if (!confirm('Включить демо-режим для презентации? Будут показаны вымышленные данные; ваши рабочие данные и заказы сохранятся и вернутся после выхода из демо.')) return;
-  try { localStorage.setItem('mpp_demo', '1'); } catch (e) {}
+  try { localStorage.setItem('mpp_demo', '1'); localStorage.setItem('mpp_boss', '1'); } catch (e) {}
   history.replaceState(null, '', '#clients'); location.reload(); return true;
 }
 function exitDemo() {
