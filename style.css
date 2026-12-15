@@ -56,3 +56,8 @@ main{padding-bottom:calc(140px + env(safe-area-inset-bottom))}
 #loader{position:fixed;left:50%;top:70px;transform:translateX(-50%);background:#fff;border:1px solid var(--line);box-shadow:0 3px 12px rgba(0,0,0,.15);border-radius:12px;padding:10px 16px;font-size:14px;z-index:20;display:flex;gap:10px;align-items:center}
 #loader[hidden]{display:none}
 .spinner{width:18px;height:18px;border:3px solid #d6e4ef;border-top-color:var(--c);border-radius:50%;animation:spin 0.8s linear infinite}
+body.demo #top{background:#b45309}
+body.demo #top::after{content:'ДЕМО';position:absolute;right:56px;top:50%;transform:translateY(-50%);font-size:11px;font-weight:700;background:#fff;color:#b45309;border-radius:6px;padding:2px 6px}
+#top{position:relative}
+.invt{width:100%;border-collapse:collapse;font-size:13px;margin:10px 0}.invt th,.invt td{border:1px solid var(--line);padding:4px 6px;text-align:left}.invt td:nth-child(n+3){text-align:right;white-space:nowrap}
+@media print{#top,#tabs,.btn,#toast,.card.mut,#net{display:none!important}body{background:#fff}.card{box-shadow:none;border:0}}

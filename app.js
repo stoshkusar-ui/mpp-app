@@ -1,6 +1,8 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '4.4.0';
+const VERSION = '5.0.0';
+// Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
+const DEMO = (() => { try { return localStorage.getItem('mpp_demo') === '1'; } catch (e) { return false; } })();
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const money = n => (Math.round((n || 0) * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
@@ -10,13 +12,13 @@ const uuid = () => crypto.randomUUID ? crypto.randomUUID()
   : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g, c => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16));
 
 // ---------- IndexedDB ----------
-const STORES = ['kv', 'warehouses', 'price_types', 'clients', 'products', 'prices', 'stock', 'orders'];
+const STORES = ['kv', 'warehouses', 'price_types', 'clients', 'products', 'prices', 'stock', 'orders', 'folders'];
 let idb;
 function openDB() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open('mpp', 1);
+    const r = indexedDB.open(DEMO ? 'mpp-demo' : 'mpp', 2);
     r.onupgradeneeded = () => STORES.forEach(s => r.result.objectStoreNames.contains(s) || r.result.createObjectStore(s, { keyPath: s === 'kv' ? 'k' : 'id' }));
-    r.onsuccess = () => res(idb = r.result);
+    r.onsuccess = () => { idb = r.result; idb.onversionchange = () => { idb.close(); location.reload(); }; res(idb); };
     r.onerror = () => rej(r.error);
   });
 }
@@ -30,7 +32,7 @@ async function delOrder(id) { const t = tx(['orders'], 'readwrite'); t.objectSto
 
 // ---------- состояние в памяти ----------
 const S = { agent: null, created: '', clients: new Map(), products: new Map(), prices: new Map(), stock: new Map(),
-  warehouses: new Map(), price_types: new Map(), orders: new Map(), groups: [], syncing: false, lastSync: 0 };
+  warehouses: new Map(), price_types: new Map(), orders: new Map(), folders: new Map(), newClients: [], groups: [], syncing: false, lastSync: 0 };
 
 // Чтение нескольких хранилищ одной транзакцией, параллельно
 function getMany(names) {
@@ -42,10 +44,11 @@ function getMany(names) {
 }
 // Этап 1 (быстро): МПП, клиенты, заказы — сразу показываем экран
 async function loadCore() {
-  const d = await getMany(['kv', 'warehouses', 'price_types', 'clients', 'orders']);
+  const d = await getMany(['kv', 'warehouses', 'price_types', 'clients', 'orders', 'folders']);
   const kv = new Map(d.kv.map(x => [x.k, x.v]));
   S.agent = kv.get('agent') || null; S.lastSync = kv.get('lastSync') || 0; S.created = kv.get('created') || '';
-  for (const n of ['warehouses', 'price_types', 'clients', 'orders']) S[n] = new Map(d[n].map(x => [x.id, x]));
+  S.newClients = kv.get('newClients') || [];
+  for (const n of ['warehouses', 'price_types', 'clients', 'orders', 'folders']) S[n] = new Map(d[n].map(x => [x.id, x]));
 }
 // Этап 2 (в фоне): товары, цены, остатки
 let catalogReady = false;
@@ -80,10 +83,10 @@ function priceFor(productId, client, ptOverride) {
 }
 
 // ---------- обмен файлами (через Telegram) ----------
-const DATA_STORES = ['warehouses', 'price_types', 'clients', 'products', 'prices', 'stock'];
+const DATA_STORES = ['warehouses', 'price_types', 'clients', 'products', 'prices', 'stock', 'folders'];
 
 // Файл данных от 1С: {format:'mpp-data', agent, created, tables, orders}
-async function importData(text) {
+async function importData(text, quiet) {
   let d;
   try { d = JSON.parse(text); } catch (e) { throw new Error('Это не файл данных МПП'); }
   if (!d || d.format !== 'mpp-data' || !d.tables || !d.agent) throw new Error('Это не файл данных МПП');
@@ -116,7 +119,7 @@ async function importData(text) {
   await done(t);
   S.agent = d.agent;
   await loadAll();
-  toast(`Данные на ${fmtCreated(d.created)} загружены: ${S.clients.size} клиентов, ${S.products.size} товаров` + (changed ? `, статусов заказов: ${changed}` : ''));
+  if (!quiet) toast(`Данные на ${fmtCreated(d.created)} загружены: ${S.clients.size} клиентов, ${S.products.size} товаров` + (changed ? `, статусов заказов: ${changed}` : ''));
   return true;
 }
 const fmtCreated = c => c ? new Date(c).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
@@ -197,7 +200,7 @@ async function autoSend(list, quiet) {
 let stBusy = false;
 async function pollStatuses() {
   if (stBusy || !postOK() || !navigator.onLine) return;
-  if (![...S.orders.values()].some(o => o.status === 'sent')) return;
+  if (![...S.orders.values()].some(o => o.status === 'sent') && !S.newClients.some(n => n.status === 'sent')) return;
   stBusy = true;
   try {
     const u = `https://api.telegram.org/bot${S.agent.post.token}/getUpdates?timeout=0&limit=100&allowed_updates=${encodeURIComponent('["channel_post"]')}`;
@@ -206,6 +209,7 @@ async function pollStatuses() {
     let changed = 0, loaded = [];
     for (const up of j.result) {
       const t = up.channel_post && up.channel_post.text;
+      if (t && t.startsWith('#ncr ')) { if (await applyNewClientResult(t.slice(5))) changed++; continue; }
       if (!t || !t.startsWith('#st ')) continue;
       let d; try { d = JSON.parse(t.slice(4)); } catch (e) { continue; }
       if (!d || String(d.l) !== String(S.agent.login) || !Array.isArray(d.o)) continue;
@@ -220,9 +224,9 @@ async function pollStatuses() {
       }
     }
     if (changed) {
-      toast(loaded.length ? `В 1С создан счёт № ${loaded.join(', ')}` : 'Статусы заказов обновлены');
+      if (loaded.length) toast(`В 1С создан счёт № ${loaded.join(', ')}`);
       const r = location.hash.slice(1).split('/')[0];
-      if (['orders', 'cart', 'client', 'sync'].includes(r)) render();
+      if (['orders', 'cart', 'client', 'clients', 'sync', ''].includes(r)) render();
     }
   } catch (e) { /* нет сети — попробуем позже */ } finally { stBusy = false; }
 }
@@ -236,6 +240,7 @@ async function flushQueue() {
 async function sendOrders() {
   const list = [...S.orders.values()].filter(o => o.status === 'queued');
   if (!list.length) { toast('Нет заказов к отправке'); return; }
+  if (DEMO) { await demoSend(list); return; }
   if (postOK()) {
     if (!navigator.onLine) { toast('Нет интернета. Заказ сохранён и уйдёт в офис сам, когда появится сеть.'); render(); return; }
     if (await autoSend(list)) { render(); return; }
@@ -264,6 +269,7 @@ async function sendOrders() {
 
 // Счёт на оплату (PDF) придёт от бота в Telegram
 async function requestInvoice(o) {
+  if (DEMO) { location.hash = '#invoice/' + o.id; return; }
   if (postOK() && navigator.onLine) {
     try {
       const fd = new FormData();
@@ -279,6 +285,7 @@ async function requestInvoice(o) {
 }
 
 async function resetAll() {
+  if (DEMO) return demoRestart();
   const unsent = [...S.orders.values()].filter(o => o.status === 'queued' || o.status === 'draft').length;
   if (!confirm('Удалить с телефона все данные и заказы?' + (unsent ? ` Неотправленных заказов: ${unsent}.` : ''))) return;
   const t = tx(STORES, 'readwrite'); STORES.forEach(s => t.objectStore(s).clear()); await done(t);
@@ -331,6 +338,9 @@ function render() {
     case 'orders': return viewOrders(v);
     case 'pick': return viewPickClient(v);
     case 'sync': return viewSync(v);
+    case 'newclient': return viewNewClient(v);
+    case 'invoice': return viewInvoice(v, arg);
+    case 'boss': return viewBossDemo(v);
     default: return viewClients(v);
   }
 }
@@ -344,13 +354,24 @@ function viewWelcome(v) {
       <li>Бот пришлёт файл <b>MPP_…json</b>. Нажмите на него → «Поделиться» → <b>МПП Заказы</b>.</li>
     </ol>
     <p class="mut">Если «МПП Заказы» нет в списке «Поделиться» — сохраните файл и выберите его кнопкой ниже.</p>
-    <button class="btn" id="pick">Выбрать файл данных</button></div>`;
+    <button class="btn" id="pick">Выбрать файл данных</button>
+    <button class="btn sec" id="demo">Демо-режим для презентации</button></div>`;
   $('#pick').onclick = pickFile;
+  $('#demo').onclick = enterDemo;
 }
 
 function viewClients(v) {
   setHeader(S.agent ? S.agent.name || 'Клиенты' : 'Клиенты'); setTab('clients');
-  v.innerHTML = `<input class="search" id="q" placeholder="Поиск клиента, БИН, адрес" value="${esc(ui.clientQ)}"><div id="res"></div>`;
+  const pend = S.newClients.filter(n => n.status !== 'created' || Date.now() - (n.doneAt || 0) < 86400000);
+  v.innerHTML = `<input class="search" id="q" placeholder="Поиск клиента, БИН, адрес" value="${esc(ui.clientQ)}">
+    ${pend.length ? `<div class="list" style="margin-bottom:10px">${pend.map(n => `<div class="row"><div class="main"><div class="nm">${esc(n.name)}</div>
+      <div class="sub">${esc(n.bin)} · новый клиент${n.msg ? ' · ' + esc(n.msg) : ''}</div></div>
+      <div class="rt"><span class="badge ${NC_CLASS[n.status] || ''}">${NC_STATUS[n.status] || n.status}</span>
+      ${n.status !== 'sent' ? `<button class="del" data-nc="${esc(n.id)}" aria-label="Убрать">✕</button>` : ''}</div></div>`).join('')}</div>` : ''}
+    <div id="res"></div><a class="fab" href="#newclient" aria-label="Новый клиент">+</a>`;
+  v.querySelectorAll('button[data-nc]').forEach(b => b.onclick = async () => {
+    S.newClients = S.newClients.filter(n => n.id !== b.dataset.nc); await kvSet('newClients', S.newClients); render();
+  });
   const draw = () => {
     const q = ui.clientQ.toLowerCase();
     let list = [...S.clients.values()];
@@ -620,8 +641,14 @@ function viewSync(v) {
     <div class="card mut" style="font-size:14px">Свежие остатки: напишите боту в Telegram «<b>обновить</b>», откройте присланный файл → «Поделиться» → «МПП Заказы».</div>
     <button class="btn danger" id="reset">Удалить данные с телефона</button>
     <button class="btn sec" id="upd">Проверить обновление приложения</button>
-    <div class="more">Версия ${VERSION}</div>`;
+    ${DEMO ? `<button class="btn sec" id="boss">Сводка руководителя (пример)</button>
+      <button class="btn sec" id="demoReset">Начать презентацию заново</button>
+      <button class="btn" id="demoExit">Выйти из демо-режима</button>`
+      : `<button class="btn sec" id="demo">Демо-режим для презентации</button>`}
+    <div class="more">Версия ${VERSION}${DEMO ? ' · ДЕМО' : ''}</div>`;
   $('#upd').onclick = checkUpdate;
+  if (DEMO) { $('#boss').onclick = () => { location.hash = '#boss'; }; $('#demoExit').onclick = exitDemo; $('#demoReset').onclick = demoRestart; }
+  else $('#demo').onclick = enterDemo;
   $('#send').onclick = sendOrders;
   $('#pick').onclick = pickFile;
   $('#reset').onclick = resetAll;
@@ -644,10 +671,222 @@ async function checkUpdate() {
   } catch (e) { toast('Не удалось проверить: ' + e.message); }
 }
 
+
+// ---------- НОВЫЙ КЛИЕНТ ----------
+const NC_STATUS = { sent: 'Ждёт 1С', created: 'Создан в 1С', exists: 'Уже есть в 1С', error: 'Ошибка' };
+const NC_CLASS = { sent: 'sent', created: 'loaded', exists: 'queued', error: 'error' };
+const KINDS = [['too', 'ТОО (юрлицо)'], ['ip', 'ИП'], ['fl', 'Физическое лицо'], ['other', 'Другое юрлицо (АО, ГУ, КХ…)']];
+// Контрольная цифра ИИН/БИН Казахстана
+function binValid(b) {
+  if (!/^\d{12}$/.test(b)) return false;
+  const d = b.split('').map(Number);
+  let s = 0; for (let i = 0; i < 11; i++) s += d[i] * (i + 1);
+  let k = s % 11;
+  if (k === 10) { s = 0; for (let i = 0; i < 11; i++) s += d[i] * (((i + 2) % 11) + 1); k = s % 11; }
+  return k !== 10 && k === d[11];
+}
+function folderPath(id) {
+  const parts = []; let f = S.folders.get(id), guard = 0;
+  while (f && guard++ < 10) { parts.unshift(f.name); f = f.parent ? S.folders.get(f.parent) : null; }
+  return parts.join(' / ');
+}
+function viewNewClient(v) {
+  setHeader('Новый клиент', '#clients'); setTab('clients');
+  const folders = [...S.folders.values()].map(f => ({ id: f.id, path: folderPath(f.id) })).sort((a, b) => a.path.localeCompare(b.path, 'ru'));
+  const d = ui.nc || (ui.nc = { kind: 'too', name: '', bin: '', phone: '', addr: '', addr_fact: '', same: true, email: '', contact: '', folder: folders.length ? folders[0].id : '', comment: '' });
+  v.innerHTML = (DEMO ? `<div class="card" style="font-size:13px;background:#fff7ed">ДЕМО: БИН <b>123456789013</b> — клиент будет создан; БИН <b>060240012348</b> — покажет «уже есть в 1С».</div>` : '')
+    + `<div class="card mut" style="font-size:14px">Клиент будет создан в 1С в выбранной папке. Если такой БИН/ИИН уже есть в базе 1С — придёт уведомление, второй карточки не будет.</div>
+    <label class="f">Вид</label><select class="f" id="kind">${KINDS.map(k => `<option value="${k[0]}" ${d.kind === k[0] ? 'selected' : ''}>${k[1]}</option>`).join('')}</select>
+    <label class="f">Наименование *</label><input class="f" id="name" value="${esc(d.name)}" placeholder="${d.kind === 'ip' ? 'ИП Иванов Иван Иванович' : d.kind === 'fl' ? 'Иванов Иван Иванович' : 'ТОО «Ромашка»'}">
+    <label class="f">${d.kind === 'ip' || d.kind === 'fl' ? 'ИИН' : 'БИН'} * (12 цифр)</label><input class="f" id="bin" inputmode="numeric" maxlength="12" value="${esc(d.bin)}">
+    <div id="binMsg" class="mut" style="font-size:13px;min-height:18px"></div>
+    <label class="f">Телефон *</label><input class="f" id="phone" type="tel" value="${esc(d.phone)}" placeholder="+7 7__ ___ __ __">
+    <label class="f">Юридический адрес *</label><input class="f" id="addr" value="${esc(d.addr)}" placeholder="г. Астана, ул. …, д. …">
+    <label class="mut" style="display:block;margin:6px 0"><input type="checkbox" id="same" ${d.same ? 'checked' : ''}> фактический адрес совпадает</label>
+    <div id="factBox" ${d.same ? 'hidden' : ''}><label class="f">Фактический адрес</label><input class="f" id="addr_fact" value="${esc(d.addr_fact)}"></div>
+    <label class="f">Email</label><input class="f" id="email" type="email" value="${esc(d.email)}">
+    <label class="f">Контактное лицо</label><input class="f" id="contact" value="${esc(d.contact)}" placeholder="ФИО, должность">
+    <label class="f">Папка в 1С *</label><select class="f" id="folder">${folders.length ? folders.map(f => `<option value="${esc(f.id)}" ${d.folder === f.id ? 'selected' : ''}>${esc(f.path)}</option>`).join('') : '<option value="">— нет списка папок, обновите данные —</option>'}</select>
+    <label class="f">Комментарий для офиса</label><textarea class="f" id="comment" rows="2">${esc(d.comment)}</textarea>
+    <button class="btn" id="ncSend">Отправить в 1С</button>`;
+  const sync = () => { for (const k of ['name', 'bin', 'phone', 'addr', 'addr_fact', 'email', 'contact', 'folder', 'comment', 'kind']) d[k] = $('#' + k).value.trim(); d.same = $('#same').checked; };
+  const checkBin = () => {
+    const b = $('#bin').value.replace(/\D/g, ''); $('#bin').value = b; const m = $('#binMsg');
+    if (!b) { m.textContent = ''; return; }
+    if (b.length < 12) { m.textContent = `Ещё ${12 - b.length} цифр`; m.className = 'mut'; return; }
+    if (!binValid(b)) { m.textContent = 'Неверный БИН/ИИН: не сходится контрольная цифра'; m.className = 'bad'; return; }
+    const dup = [...S.clients.values()].find(c => (c.bin || '').trim() === b);
+    if (dup) { m.textContent = `Уже есть в вашей базе: ${dup.name}`; m.className = 'bad'; return; }
+    m.textContent = 'БИН/ИИН корректный'; m.className = 'ok';
+  };
+  $('#bin').oninput = () => { checkBin(); sync(); };
+  $('#kind').onchange = () => { sync(); viewNewClient(v); };
+  $('#same').onchange = () => { sync(); $('#factBox').hidden = d.same; };
+  v.querySelectorAll('input,textarea,select').forEach(el => { if (!el.onchange && !el.oninput) el.onchange = sync; });
+  checkBin();
+  $('#ncSend').onclick = async () => {
+    sync();
+    const err = !d.name ? 'Укажите наименование' : !binValid(d.bin) ? 'Проверьте БИН/ИИН' : !d.phone ? 'Укажите телефон'
+      : !d.addr ? 'Укажите юридический адрес' : !d.folder ? 'Выберите папку' : '';
+    if (err) { toast(err); return; }
+    const dup = [...S.clients.values()].find(c => (c.bin || '').trim() === d.bin);
+    if (dup) { toast(`Клиент с этим БИН/ИИН уже есть у вас: ${dup.name}`); return; }
+    if (S.newClients.some(n => n.bin === d.bin && n.status === 'sent')) { toast('Этот клиент уже отправлен и ждёт 1С'); return; }
+    const req = { id: uuid(), kind: d.kind, name: d.name, bin: d.bin, phone: d.phone, addr: d.addr, addr_fact: d.same ? d.addr : d.addr_fact,
+      email: d.email, contact: d.contact, folder_id: d.folder, comment: d.comment };
+    if (!DEMO && !postOK()) { toast('Нужна автоотправка (почтальон). Загрузите свежий файл данных от бота.'); return; }
+    if (!navigator.onLine && !DEMO) { toast('Нет интернета. Попробуйте, когда появится сеть.'); return; }
+    try {
+      if (DEMO) setTimeout(() => demoNewClient(req), 2500);
+      else {
+        const fd = new FormData();
+        fd.append('chat_id', S.agent.post.chat);
+        fd.append('text', '#nc ' + JSON.stringify(Object.assign({ l: S.agent.login, k: S.agent.key }, req)));
+        await postCall('sendMessage', fd);
+        setTimeout(pollStatuses, 30000); setTimeout(pollStatuses, 60000); setTimeout(pollStatuses, 100000);
+      }
+      S.newClients.unshift(Object.assign({ status: 'sent', sentAt: Date.now() }, req));
+      await kvSet('newClients', S.newClients);
+      ui.nc = null;
+      toast('Отправлено в 1С. Результат придёт примерно через минуту.');
+      location.hash = '#clients';
+    } catch (e) { toast('Не удалось отправить: ' + e.message); }
+  };
+}
+// Ответ 1С: {l, id, status: created|exists|error, msg, client:{...}}
+async function applyNewClientResult(json) {
+  let r; try { r = JSON.parse(json); } catch (e) { return false; }
+  if (!r || String(r.l) !== String(S.agent && S.agent.login)) return false;
+  const n = S.newClients.find(x => x.id === r.id);
+  if (!n || n.status === r.status) return false;
+  n.status = r.status; n.msg = r.msg || ''; n.doneAt = Date.now();
+  if (r.status === 'created' && r.client && r.client.id) {
+    const t = tx(['clients'], 'readwrite'); t.objectStore('clients').put(r.client); await done(t);
+    S.clients.set(r.client.id, r.client);
+  }
+  await kvSet('newClients', S.newClients);
+  toast(r.status === 'created' ? `Клиент «${n.name}» создан в 1С — можно делать заказ`
+    : r.status === 'exists' ? `«${n.name}»: ${r.msg || 'такой клиент уже есть в 1С'}` : `Клиент «${n.name}» не создан: ${r.msg || 'ошибка'}`);
+  return true;
+}
+
+// ---------- ДЕМО-РЕЖИМ ----------
+function enterDemo() {
+  if (!confirm('Включить демо-режим для презентации? Будут показаны вымышленные данные; ваши рабочие данные и заказы сохранятся и вернутся после выхода из демо.')) return;
+  try { localStorage.setItem('mpp_demo', '1'); } catch (e) {}
+  location.hash = '#clients'; location.reload();
+}
+function exitDemo() {
+  try { localStorage.removeItem('mpp_demo'); } catch (e) {}
+  location.hash = '#clients'; location.reload();
+}
+async function demoRestart() {
+  if (!confirm('Начать презентацию заново? Демо-заказы и демо-клиенты будут сброшены.')) return;
+  const t = tx(STORES, 'readwrite'); STORES.forEach(s => t.objectStore(s).clear()); await done(t);
+  S.agent = null; S.newClients = [];
+  await importData(JSON.stringify(demoData()), true);
+  toast('Демо-данные загружены заново'); location.hash = '#clients'; render();
+}
+let demoSeq = 0;
+async function demoSend(list) {
+  for (const o of list) { o.status = 'sent'; o.error = null; o.sentAt = Date.now(); await putOrder(o); }
+  toast(`Отправлено в офис: ${list.length}. В демо 1С ответит через 4 секунды.`); render();
+  setTimeout(async () => {
+    const nums = [];
+    for (const o of list) {
+      demoSeq = (await kvGet('demoSeq', 0)) + 1; await kvSet('demoSeq', demoSeq);
+      o.status = 'loaded'; o.onec_number = 'ДЕМО-' + String(demoSeq).padStart(4, '0'); nums.push(o.onec_number); await putOrder(o);
+    }
+    toast(`В 1С создан счёт № ${nums.join(', ')}`); render();
+  }, 4000);
+}
+async function demoNewClient(req) {
+  const n = S.newClients.find(x => x.id === req.id); if (!n) return;
+  const BASE_BINS = { '060240012348': 'ТОО «Астана Строй Маркет» — папка «Порот В.И. / Павлодар»' };
+  if (BASE_BINS[req.bin]) { await applyNewClientResult(JSON.stringify({ l: S.agent.login, id: req.id, status: 'exists', msg: 'уже есть в 1С: ' + BASE_BINS[req.bin] })); render(); return; }
+  const client = { id: 'demo-c-' + req.id.slice(0, 8), name: req.name, bin: req.bin, address: req.addr, phone: req.phone,
+    price_type_id: 'pt-melk', debt: 0, has_contract: true, folder_id: req.folder_id };
+  await applyNewClientResult(JSON.stringify({ l: S.agent.login, id: req.id, status: 'created', msg: 'договор с покупателем создан', client }));
+  render();
+}
+// Пример счёта на оплату (в демо вместо PDF от бота)
+function viewInvoice(v, id) {
+  const o = S.orders.get(id); if (!o) { location.hash = '#orders'; return; }
+  const c = S.clients.get(o.client_id) || {};
+  setHeader('Счёт на оплату', '#cart/' + id); setTab('orders');
+  const total = orderTotal(o), vat = Math.round(total * 16 / 116 * 100) / 100;
+  v.innerHTML = `<div class="card inv"><div class="mut" style="font-size:12px">ДЕМО · образец печатной формы</div>
+    <h2>Счёт на оплату № ${esc(o.onec_number || '—')} от ${new Date(o.created).toLocaleDateString('ru-RU')}</h2>
+    <div class="kv"><span class="mut">Поставщик</span><span>ТОО «Демо Поставщик»</span></div>
+    <div class="kv"><span class="mut">Покупатель</span><span>${esc(c.name || '')}${c.bin ? ', БИН ' + esc(c.bin) : ''}</span></div>
+    <table class="invt"><tr><th>№</th><th>Товар</th><th>Кол.</th><th>Цена</th><th>Сумма</th></tr>
+    ${o.items.map((i, k) => { const p = S.products.get(i.product_id) || {}; return `<tr><td>${k + 1}</td><td>${esc(p.name || '')}</td><td>${qfmt(i.qty)}</td><td>${money(i.price)}</td><td>${money(i.qty * i.price)}</td></tr>`; }).join('')}
+    </table>
+    <div class="kv"><span class="mut">Итого</span><b>${money(total)} ₸</b></div>
+    <div class="kv"><span class="mut">в т.ч. НДС 16%</span><span>${money(vat)} ₸</span></div></div>
+    <button class="btn sec" id="print">Печать / сохранить PDF</button>
+    <div class="card mut" style="font-size:14px">В рабочем режиме этот счёт в PDF присылает бот в Telegram — его можно сразу переслать клиенту.</div>`;
+  $('#print').onclick = () => window.print();
+}
+// Сводка руководителя на демо-данных
+function viewBossDemo(v) {
+  setHeader('Сводка руководителя', '#sync'); setTab('sync');
+  const mine = [...S.orders.values()].filter(o => o.status === 'loaded');
+  const mySum = mine.reduce((s, o) => s + orderTotal(o), 0);
+  const rows = [['Демо МПП (вы)', mySum, mine.length, 0, 4820000 + mySum, 41 + mine.length],
+    ['Хасаншин В.А.', 1245600, 6, 0, 18350400, 87], ['Порот В.И. (Павлодар)', 684300, 4, 1, 9120700, 52],
+    ['Пугачёв В.А. (Кокшетау)', 412900, 3, 0, 6011200, 38], ['Розница МСЦ', 238500, 9, 0, 3940300, 140]];
+  const day = rows.reduce((s, r) => s + r[1], 0), cnt = rows.reduce((s, r) => s + r[2], 0), dev = rows.reduce((s, r) => s + r[3], 0), mon = rows.reduce((s, r) => s + r[4], 0);
+  v.innerHTML = `<div class="card mut" style="font-size:13px">ДЕМО. В рабочем режиме бот присылает эту сводку руководителю в Telegram в будни в 18:00, Excel — по запросу.</div>
+    <div class="card"><h2>📊 Отгрузки МПП за ${new Date().toLocaleDateString('ru-RU')}</h2>
+    <div class="kv"><span class="mut">Итого за день</span><b>${money(day)} ₸ · ${cnt} реал.</b></div>
+    <div class="kv"><span class="mut">По ценам договоров</span><span class="ok">✅ ${cnt - dev}</span></div>
+    <div class="kv"><span class="mut">С отклонением</span><span class="${dev ? 'bad' : ''}">⚠️ ${dev}</span></div>
+    <div class="kv"><span class="mut">С начала месяца</span><b>${money(mon)} ₸</b></div></div>
+    <div class="list">${rows.map(r => `<div class="row"><div class="main"><div class="nm">${esc(r[0])}</div>
+      <div class="sub">месяц: ${money(r[4])} ₸ (${r[5]})</div></div><div class="rt">${r[2] ? money(r[1]) + ' ₸' : '—'}<br>${r[2] ? (r[3] ? `<span class="bad">⚠️ ${r[3]}</span>` : '<span class="ok">✅</span>') : ''}</div></div>`).join('')}</div>
+    <div class="card" style="font-size:14px"><b>⚠️ Отклонение от цены договора</b><br>Порот В.И. · № 20000013041 · ТОО «Северный Двор»<br>
+    договор: Мелкооптовая цена; по факту: Крупнооптовая цена<br>строк с отклонением 2 из 5, разница −18 400 ₸</div>`;
+}
+// Вымышленные данные для презентации
+function demoData() {
+  const pt = [{ id: 'pt-melk', name: 'Мелкооптовая цена' }, { id: 'pt-krup', name: 'Крупнооптовая цена' }, { id: 'pt-dil', name: 'Дилерская цена' }];
+  const k = { 'pt-melk': 1, 'pt-krup': 0.93, 'pt-dil': 0.88 };
+  const groups = [['Генераторы', ['Электрогенератор бензиновый 2,5 кВт', 'Электрогенератор бензиновый 5,5 кВт', 'Электрогенератор инверторный 3,5 кВт', 'Электрогенератор дизельный 6 кВт', 'Электрогенератор с АВР 8 кВт'], 160000],
+    ['Насосное оборудование', ['Насосная станция 800 Вт', 'Насосная станция с инвертором 1,5 кВт', 'Насос погружной дренажный 750 Вт', 'Насос скважинный 1,1 кВт', 'Насос циркуляционный 25/40'], 45000],
+    ['Стабилизаторы', ['Стабилизатор напряжения 5 кВА', 'Стабилизатор напряжения 10 кВА', 'Стабилизатор однофазный 2 кВА', 'Стабилизатор трёхфазный 15 кВА'], 60000],
+    ['Сварочное', ['Сварочный аппарат инверторный 190 А', 'Сварочный аппарат 220 А', 'Полуавтомат сварочный 250 А', 'Маска сварщика «хамелеон»'], 38000],
+    ['Электроинструмент', ['Дрель ударная 850 Вт', 'Перфоратор 1200 Вт', 'Шуруповёрт аккумуляторный 18 В', 'Угловая шлифмашина 125 мм', 'Гайковёрт аккумуляторный', 'Лобзик электрический 650 Вт', 'Пила дисковая 1600 Вт'], 26000],
+    ['Компрессоры', ['Компрессор масляный 50 л', 'Компрессор безмасляный 24 л', 'Компрессор ременной 100 л'], 85000],
+    ['Садовая техника', ['Триммер бензиновый', 'Газонокосилка бензиновая', 'Мотоблок 7 л.с.', 'Культиватор бензиновый', 'Снегоуборщик 6,5 л.с.'], 70000]];
+  const products = [], prices = [], stock = [];
+  let n = 0;
+  for (const [g, names, base] of groups) for (const nm of names) {
+    n++; const id = 'p' + n, price = Math.round(base * (0.6 + ((n * 37) % 90) / 100) / 10) * 10;
+    products.push({ id, name: nm, sku: `${60 + (n % 20)}/1/${n}`, unit: 'шт', grp: g });
+    for (const t of pt) prices.push({ product_id: id, price_type_id: t.id, price: Math.round(price * k[t.id]) });
+    if (n % 5 !== 0) stock.push({ product_id: id, warehouse_id: 'w1', qty: (n * 7) % 23 + 1 });
+  }
+  const folders = [{ id: 'f-root', name: 'Демо МПП', parent: '' }, { id: 'f-ast', name: 'Астана', parent: 'f-root' }, { id: 'f-kos', name: 'Косшы', parent: 'f-root' }, { id: 'f-stp', name: 'Степногорск', parent: 'f-root' }];
+  const names = ['ТОО «Северный Двор»', 'ИП Ахметов Б.К.', 'ТОО «СтройМаркет Есиль»', 'ИП Ким Е.В.', 'ТОО «Агро Сервис Акмола»', 'ИП Жуматаев Н.С.', 'ТОО «ТехноДом»', 'ИП Смагулова А.М.',
+    'ТОО «Мастер Инструмент»', 'ИП Петренко В.В.', 'ТОО «Сарыарка Снаб»', 'ИП Нурланов Д.Е.', 'ТОО «Энергия Плюс»', 'ИП Байжанова Г.Т.', 'ТОО «Дом и Сад»', 'ИП Ибраев К.А.'];
+  const fl = ['f-ast', 'f-ast', 'f-kos', 'f-ast', 'f-stp', 'f-ast', 'f-kos', 'f-ast', 'f-ast', 'f-stp', 'f-ast', 'f-kos', 'f-ast', 'f-ast', 'f-stp', 'f-ast'];
+  const clients = names.map((nm, i) => ({ id: 'c' + (i + 1), name: nm, bin: String(900000000000 + i * 1111111), address: ['г. Астана', 'пос. Косшы', 'г. Степногорск'][i % 3] + `, ул. Демо, ${i + 3}`,
+    phone: `+7 701 555 ${String(10 + i).padStart(2, '0')} ${String(30 + i).padStart(2, '0')}`, price_type_id: i % 4 === 1 ? 'pt-krup' : 'pt-melk',
+    debt: i % 3 === 0 ? (i + 1) * 12500 : 0, has_contract: i !== 7, folder_id: fl[i] }));
+  return { format: 'mpp-data', version: 1, created: new Date().toISOString(),
+    agent: { login: 'demo', name: 'Демо МПП', warehouse_id: 'w1', price_type_id: 'pt-melk', price_type_ids: pt.map(t => t.id) },
+    tables: { warehouses: [{ id: 'w1', name: 'Склад Астана (демо)' }], price_types: pt, clients, products, prices, stock, folders }, orders: [] };
+}
+
 // ---------- запуск ----------
 (async function start() {
   await openDB();
   await loadCore();                         // 1) клиенты и заказы — экран сразу
+  if (DEMO) {
+    document.body.classList.add('demo');
+    if (!S.agent) { await importData(JSON.stringify(demoData()), true); }
+  }
   $('#syncBtn').onclick = () => { location.hash = '#sync'; };
   window.addEventListener('hashchange', render);
   if (!S.agent) { if (location.hash !== '#welcome') location.hash = '#welcome'; }
