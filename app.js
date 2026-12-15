@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.1.0';
+const VERSION = '5.2.0';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -194,6 +194,7 @@ async function autoSend(list, quiet) {
     return true;
   } catch (e) {
     if (!quiet) toast('Автоотправка не удалась: ' + e.message);
+    reportError('заказы не отправились: ' + e.message);
     return false;
   } finally { autoBusy = false; }
 }
@@ -279,6 +280,7 @@ async function applyPendingData() {
     }
   } catch (e) {
     if (/password/i.test(e.message)) pendingData = null;   // не наш ключ — не пытаемся снова
+    reportError('данные из 1С не загрузились: ' + e.message);
   } finally { dataBusy = false; }
 }
 // Данные старше часа и свежих в канале нет — просим 1С прислать (не чаще раза в 30 минут)
@@ -294,6 +296,36 @@ async function requestDataIfOld() {
   fd.append('disable_notification', 'true');
   try { await postCall('sendMessage', fd); setTimeout(pollStatuses, 60000); setTimeout(pollStatuses, 120000); } catch (e) { /* позже */ }
 }
+// ---------- состояние приложения → 1С (для руководителя: статус и сбои) ----------
+// «#hb {...}» в канал офиса: версия, время данных, очередь заказов, последняя ошибка. 1С удаляет сообщение сразу.
+const isNetErr = m => /failed to fetch|networkerror|load failed|network|сети|timeout|aborted/i.test(m || '');
+async function reportError(msg) {
+  if (DEMO || isNetErr(msg)) return;            // обрыв сети — не сбой: заказы ждут в очереди и уйдут сами
+  try { await kvSet('lastErr', { t: Date.now(), msg: String(msg).slice(0, 200) }); } catch (e) {}
+  setTimeout(() => sendHeartbeat(true), 1500);
+}
+let hbBusy = false;
+async function sendHeartbeat(urgent) {
+  if (hbBusy || DEMO || !postOK() || !navigator.onLine || !S.agent.key) return;
+  const last = await kvGet('hbAt', 0);
+  if (Date.now() - last < (urgent ? 2 * 60000 : 30 * 60000)) return;
+  hbBusy = true;
+  try {
+    const err = await kvGet('lastErr', null);
+    const cnt = st => [...S.orders.values()].filter(o => o.status === st).length;
+    const body = { l: S.agent.login, k: S.agent.key, v: VERSION, c: S.created || '', q: cnt('queued'), w: cnt('sent'), e: err ? err.msg : '' };
+    const fd = new FormData();
+    fd.append('chat_id', S.agent.post.chat);
+    fd.append('text', '#hb ' + JSON.stringify(body));
+    fd.append('disable_notification', 'true');
+    await postCall('sendMessage', fd);
+    await kvSet('hbAt', Date.now());
+    if (err) await kvSet('lastErr', null);
+  } catch (e) { /* нет сети — сообщим позже */ } finally { hbBusy = false; }
+}
+window.addEventListener('error', e => reportError('ошибка приложения: ' + (e.message || '')));
+window.addEventListener('unhandledrejection', e => reportError('ошибка приложения: ' + ((e.reason && e.reason.message) || e.reason || '')));
+
 async function requestDataNow() {
   if (!postOK()) { toast('Нет связи с офисом: загрузите файл данных от бота один раз.'); return; }
   await kvSet('dataRequested', 0);
@@ -1006,6 +1038,9 @@ function demoData() {
   window.addEventListener('online', () => { flushQueue(); pollStatuses(); });
   setTimeout(flushQueue, 1500);
   setTimeout(pollStatuses, 2500);
+  setTimeout(() => sendHeartbeat(false), 6000);
+  setInterval(() => { if (document.visibilityState === 'visible') sendHeartbeat(false); }, 5 * 60000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') setTimeout(() => sendHeartbeat(false), 4000); });
   setInterval(() => { if (document.visibilityState === 'visible') pollStatuses(); }, 60000);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pollStatuses(); });
 })();
