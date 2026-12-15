@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.2.0';
+const VERSION = '5.2.1';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -466,9 +466,11 @@ function viewWelcome(v) {
     </ol>
     <p class="mut">Если «МПП Заказы» нет в списке «Поделиться» — сохраните файл и выберите его кнопкой ниже.</p>
     <button class="btn" id="pick">Выбрать файл данных</button>
-    ${BOSS ? '<button class="btn sec" id="demo">Демо-режим для презентации</button>' : ''}</div>`;
+    ${BOSS ? '<button class="btn sec" id="demo">Демо-режим для презентации</button>' : ''}</div>
+    <div class="more" id="ver">Версия ${VERSION}</div>`;
   $('#pick').onclick = pickFile;
   if (BOSS) $('#demo').onclick = enterDemo;
+  secretDemoTap($('#ver'));
 }
 
 function viewClients(v) {
@@ -760,10 +762,11 @@ function viewSync(v) {
       <button class="btn sec" id="demoReset">Начать презентацию заново</button>
       <button class="btn" id="demoExit">Выйти из демо-режима</button>`
       : BOSS ? `<button class="btn sec" id="demo">Демо-режим для презентации</button>` : ''}
-    <div class="more">Версия ${VERSION}${DEMO ? ' · ДЕМО' : ''}</div>`;
+    <div class="more" id="ver">Версия ${VERSION}${DEMO ? ' · ДЕМО' : ''}</div>`;
   $('#upd').onclick = checkUpdate;
   if (DEMO) { $('#boss').onclick = () => { location.hash = '#boss'; }; $('#demoExit').onclick = exitDemo; $('#demoReset').onclick = demoRestart; }
   else if (BOSS) $('#demo').onclick = enterDemo;
+  if (!DEMO) secretDemoTap($('#ver'));
   $('#send').onclick = sendOrders;
   if ($('#refreshNow')) $('#refreshNow').onclick = requestDataNow;
   $('#pick').onclick = pickFile;
@@ -887,6 +890,16 @@ async function applyNewClientResult(json) {
 }
 
 // ---------- ДЕМО-РЕЖИМ ----------
+// Запасной вход для руководителя (нужен на iPhone: у приложения с экрана «Домой» своя память, ссылка #demo из Safari туда не попадает):
+// 7 нажатий подряд на строку «Версия …»
+function secretDemoTap(el) {
+  if (!el) return;
+  let n = 0, t = 0;
+  el.addEventListener('click', () => {
+    const now = Date.now(); n = now - t < 1500 ? n + 1 : 1; t = now;
+    if (n >= 7) { n = 0; enterDemo(); }
+  });
+}
 function enterDemo() {
   if (!confirm('Включить демо-режим для презентации? Будут показаны вымышленные данные; ваши рабочие данные и заказы сохранятся и вернутся после выхода из демо.')) return;
   try { localStorage.setItem('mpp_demo', '1'); localStorage.setItem('mpp_boss', '1'); } catch (e) {}
