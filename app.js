@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.3.0';
+const VERSION = '5.3.1';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -479,7 +479,7 @@ function render() {
 
 // ---------- РЕЖИМ РУКОВОДИТЕЛЯ ----------
 const isBoss = () => !!(S.agent && S.agent.role === 'boss' && !DEMO && S.boss);
-const bf = { period: 'today', only: 'all', mpp: '', q: '' };
+const bf = { view: 'inv', period: 'today', only: 'all', mpp: '', q: '' };
 let bossTabs = false;
 function renderBoss(v, route, arg) {
   if (!bossTabs) {
@@ -489,6 +489,7 @@ function renderBoss(v, route, arg) {
   $('#tabs').hidden = false;
   const bar = document.querySelector('.bar'); if (bar) bar.remove();
   if (route === 'bo') return viewBossOrder(v, arg);
+  if (route === 'bs') return viewBossShip(v, arg);
   if (route === 'bmpp') return viewBossMpps(v);
   if (route === 'sync') return viewBossSync(v);
   if (route !== 'border') history.replaceState(null, '', '#border');
@@ -524,7 +525,10 @@ function bossRow(o) {
 function viewBossOrders(v) {
   setHeader('Заказы МПП'); setTab('border');
   const chip = (k, val, txt) => `<button class="chip ${bf[k] === val ? 'on' : ''}" data-k="${k}" data-v="${val}">${txt}</button>`;
-  v.innerHTML = `<div class="chips">${chip('period', 'today', 'Сегодня')}${chip('period', 'week', '7 дней')}
+  const ships = S.boss.ships || [];
+  const top = `<div class="chips">${chip('view', 'inv', '🧾 Счета')}${chip('view', 'ship', `🚚 Отгрузки сегодня (${ships.length})`)}</div>`;
+  if (bf.view === 'ship') return viewBossShips(v, top, chip);
+  v.innerHTML = top + `<div class="chips">${chip('period', 'today', 'Сегодня')}${chip('period', 'week', '7 дней')}
       ${chip('only', 'all', 'Все')}${chip('only', 'noship', 'Не отгружено')}${chip('only', 'nopay', 'Не оплачено')}${chip('only', 'app', '📱 Из приложения')}${chip('only', 'cancel', 'Отменённые')}</div>
     <select class="f" id="bmpp" style="margin-bottom:8px"><option value="">Все МПП</option>${S.boss.mpps.map(m => `<option value="${m.id}" ${bf.mpp === m.id ? 'selected' : ''}>${m.color} ${esc(m.name)}</option>`).join('')}</select>
     <input class="search" id="bq" placeholder="Поиск: клиент или № счёта" value="${esc(bf.q)}">
@@ -542,6 +546,45 @@ function viewBossOrders(v) {
   v.querySelectorAll('.chip').forEach(b => b.onclick = () => { bf[b.dataset.k] = b.dataset.v; render(); });
   $('#bmpp').onchange = e => { bf.mpp = e.target.value; draw(); };
   $('#bq').oninput = e => { bf.q = e.target.value; draw(); };
+}
+function viewBossShips(v, top, chip) {
+  const mppSel = `<select class="f" id="bmpp" style="margin-bottom:8px"><option value="">Все МПП</option>${S.boss.mpps.map(m => `<option value="${m.id}" ${bf.mpp === m.id ? 'selected' : ''}>${m.color} ${esc(m.name)}</option>`).join('')}</select>`;
+  v.innerHTML = top + `<div class="chips">${chip('only', 'all', 'Все')}${chip('only', 'bad', '⚠️ Несоответствие цен')}</div>` + mppSel + '<div id="blist"></div>'
+    + `<div class="more">Отгрузки (реализации) за сегодня на ${fmtCreated(S.created)}. Другой день — в боте: «сводка 14.12»</div>`;
+  const draw = () => {
+    const list = (S.boss.ships || []).filter(x => (!bf.mpp || x.m === bf.mpp) && (bf.only !== 'bad' || !x.ok)).sort((a, b) => b.d.localeCompare(a.d));
+    const sum = list.reduce((a, x) => a + (x.s || 0), 0), okc = list.filter(x => x.ok).length;
+    $('#blist').innerHTML = `<div class="card"><div class="kv"><span class="mut">Отгрузка за день</span><b>${money(Math.round(sum))} ₸</b></div>
+      <div class="kv"><span class="mut">Выгружено заказов</span><b>${list.length}</b></div>
+      <div class="kv"><span class="mut">Цены согласно договорам</span><span class="${okc === list.length ? 'ok' : 'warn'}">${okc}</span></div></div>`
+      + (list.length ? `<div class="list">${list.map((x, i) => `<a class="row" href="#bs/${encodeURIComponent(x.n + '|' + x.c)}"><div class="main">
+        <div class="nm">${x.ok ? '✅' : '⚠️'} ${esc(x.c)}</div>
+        <div class="sub">№ ${esc(x.n)} · ${fmtIso(x.d).slice(6)} · ${esc(shortName(mppById(x.m).name))}</div>
+        ${x.ok ? '' : `<div class="sub warn">договор: ${esc(x.dog)} → отгрузка: ${esc(x.fact || x.doc)}</div>`}</div>
+        <div class="rt"><b>${money(Math.round(x.s || 0))} ₸</b></div></a>`).join('')}</div>` : '<div class="empty">Отгрузок нет</div>');
+  };
+  draw();
+  v.querySelectorAll('.chip').forEach(b => b.onclick = () => { bf[b.dataset.k] = b.dataset.v; if (b.dataset.k === 'view') bf.only = 'all'; render(); });
+  $('#bmpp').onchange = e => { bf.mpp = e.target.value; draw(); };
+}
+function viewBossShip(v, key) {
+  const k = decodeURIComponent(key || '');
+  const x = (S.boss.ships || []).find(y => y.n + '|' + y.c === k);
+  setHeader(x ? 'Отгрузка № ' + x.n : 'Отгрузка', '#border'); setTab('border');
+  if (!x) { v.innerHTML = '<div class="empty">Отгрузка не найдена (данные обновились)</div>'; return; }
+  const m = mppById(x.m);
+  v.innerHTML = `<div class="card"><h2>${x.ok ? '✅' : '⚠️'} ${esc(x.c)}</h2>
+    <div class="kv"><span class="mut">Реализация</span><span>№ ${esc(x.n)} от ${fmtIso(x.d)}</span></div>
+    <div class="kv"><span class="mut">МПП</span><span>${m.color} ${esc(m.name)}</span></div>
+    <div class="kv"><span class="mut">Сумма</span><b>${money(Math.round(x.s || 0))} ₸</b></div>
+    <div class="kv"><span class="mut">Тип цен договора</span><span>${esc(x.dog)}</span></div>
+    <div class="kv"><span class="mut">Тип цен в документе</span><span>${esc(x.doc || '—')}</span></div>
+    <div class="kv"><span class="mut">Цены</span><span class="${x.ok ? 'ok' : 'bad'}">${x.ok ? 'согласно договору' : 'несоответствие'}</span></div>
+    ${x.ok ? '' : `<div class="kv"><span class="mut">Строк с отклонением</span><span>${x.bad} из ${x.rows}</span></div>
+    <div class="kv"><span class="mut">Разница с договором</span><b class="${x.diff < 0 ? 'bad' : 'ok'}">${x.diff > 0 ? '+' : ''}${money(Math.round(x.diff || 0))} ₸</b></div>`}</div>`
+    + ((x.lines || []).length ? `<div class="card" style="overflow-x:auto"><b>Строки с отклонением</b><table class="invt"><tr><th>Товар</th><th>Кол.</th><th>Факт</th><th>Договор</th></tr>
+      ${x.lines.map(l => `<tr><td>${esc(l[0])}<br><span class="mut">${esc(l[4])}</span></td><td>${l[1]}</td><td>${money(Math.round(l[2]))}</td><td>${l[3] ? money(Math.round(l[3])) : '—'}</td></tr>`).join('')}</table></div>`
+      : (x.ok ? '' : '<div class="card mut">Тип цен в документе отличается от договора, строки по ценам совпали.</div>'));
 }
 function viewBossOrder(v, id) {
   const o = S.boss.orders.find(x => x.id === id);
