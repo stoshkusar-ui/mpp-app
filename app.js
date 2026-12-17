@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.3.1';
+const VERSION = '5.3.2';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -257,10 +257,23 @@ async function pollStatuses() {
       const r = location.hash.slice(1).split('/')[0];
       if (['orders', 'cart', 'client', 'clients', 'sync', ''].includes(r)) render();
     }
+    await resendStale();
     if (df && df.created > (S.created || '')) pendingData = df;
     else if (!df || df.created <= (S.created || '')) await requestDataIfOld();
     await applyPendingData();
   } catch (e) { /* нет сети — попробуем позже */ } finally { stBusy = false; }
+}
+
+// Заказ «Ждёт 1С» дольше 3 часов (1С была выключена, Telegram хранит сообщения только сутки) — отправляем ещё раз сами.
+// Дубля в 1С не будет: 1С узнаёт заказ по его номеру в приложении.
+async function resendStale() {
+  if (S.agent.role === 'boss' || DEMO) return;
+  const now = Date.now();
+  const stale = [...S.orders.values()].filter(o => o.status === 'sent' && o.sentAt && now - o.sentAt > 3 * 3600000);
+  if (!stale.length) return;
+  if (now - await kvGet('autoResendAt', 0) < 3 * 3600000) return;
+  await kvSet('autoResendAt', now);
+  if (await autoSend(stale, true)) toast(`Заказы без ответа 1С отправлены повторно: ${stale.length}`);
 }
 
 // ---------- автозагрузка данных из канала офиса ----------
