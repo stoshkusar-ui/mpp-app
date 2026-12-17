@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.3.3';
+const VERSION = '5.4.0';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -278,8 +278,22 @@ async function resendStale() {
 
 // ---------- автозагрузка данных из канала офиса ----------
 // 1С кладёт в канал zip с данными МПП, зашифрованный его личным ключом; приложение скачивает и загружает само.
-let pendingData = null, dataBusy = false;
+let pendingData = null, dataBusy = false, lastLoadErr = null;
 const EDIT_ROUTES = ['order', 'cart', 'newclient'];
+// Файл данных из канала: скрипт вида window.__mppDF("base64 зашифрованного zip")
+function loadScriptData(url) {
+  return new Promise((res, rej) => {
+    const sc = document.createElement('script');
+    const done = (fn, v) => { clearTimeout(tm); delete window.__mppDF; sc.remove(); fn(v); };
+    const tm = setTimeout(() => done(rej, new Error('файл не загрузился за 90 с')), 90000);
+    window.__mppDF = b64 => {
+      try { const bin = atob(b64); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); done(res, u); }
+      catch (e) { done(rej, e); }
+    };
+    sc.onerror = () => done(rej, new Error('файл из Telegram не загрузился'));
+    sc.src = url; document.head.appendChild(sc);
+  });
+}
 function loadZipLib() {
   if (window.zip) return Promise.resolve(window.zip);
   return new Promise((res, rej) => {
@@ -296,24 +310,33 @@ async function applyPendingData() {
   const df = pendingData;
   try {
     const f = await postCall('getFile', (() => { const fd = new FormData(); fd.append('file_id', df.file_id); return fd; })());
-    const r = await fetch(`https://api.telegram.org/file/bot${S.agent.post.token}/${f.file_path}`, { cache: 'no-store' });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const url = `https://api.telegram.org/file/bot${S.agent.post.token}/${f.file_path}`;
+    let bytes;
+    if (/\.js$/i.test(f.file_path)) bytes = await loadScriptData(url);   // файлы Telegram не читаются fetch'ем (нет CORS)
+    else {
+      const r = await fetch(url, { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      bytes = new Uint8Array(await r.arrayBuffer());
+    }
     const zip = await loadZipLib();
     zip.configure({ useWebWorkers: false });
-    const reader = new zip.ZipReader(new zip.Uint8ArrayReader(new Uint8Array(await r.arrayBuffer())));
+    const reader = new zip.ZipReader(new zip.Uint8ArrayReader(bytes));
     const entries = await reader.getEntries();
     const text = await entries[0].getData(new zip.TextWriter(), { password: S.agent.key });
     await reader.close();
     if (EDIT_ROUTES.includes(location.hash.slice(1).split('/')[0])) return;   // пока качали, начали заказ
     if (await importData(text, true)) {
       pendingData = null;
+      await kvSet('loadErr', null); lastLoadErr = null;
       setTimeout(() => sendHeartbeat(false, true), 1000);   // руководитель сразу видит свежие данные в «статусе»
       toast(S.agent.role === 'boss' ? `Заказы МПП обновлены на ${fmtCreated(S.created)}` : `Данные обновлены: остатки и цены на ${fmtCreated(S.created)}`);
       render();
     }
   } catch (e) {
     if (/password/i.test(e.message)) pendingData = null;   // не наш ключ — не пытаемся снова
-    reportError('данные из 1С не загрузились: ' + e.message);
+    const msg = 'данные из 1С не загрузились: ' + (e.message || e);
+    await kvSet('loadErr', { t: Date.now(), msg }); lastLoadErr = msg;
+    reportError(msg, true);
   } finally { dataBusy = false; }
 }
 // Данные старше часа и свежих в канале нет — просим 1С прислать (не чаще раза в 30 минут)
@@ -333,8 +356,8 @@ async function requestDataIfOld() {
 // ---------- состояние приложения → 1С (для руководителя: статус и сбои) ----------
 // «#hb {...}» в канал офиса: версия, время данных, очередь заказов, последняя ошибка. 1С удаляет сообщение сразу.
 const isNetErr = m => /failed to fetch|networkerror|load failed|network|сети|timeout|aborted/i.test(m || '');
-async function reportError(msg) {
-  if (DEMO || isNetErr(msg)) return;            // обрыв сети — не сбой: заказы ждут в очереди и уйдут сами
+async function reportError(msg, always) {
+  if (DEMO || (!always && isNetErr(msg))) return;            // обрыв сети — не сбой: заказы ждут в очереди и уйдут сами
   try { await kvSet('lastErr', { t: Date.now(), msg: String(msg).slice(0, 200) }); } catch (e) {}
   setTimeout(() => sendHeartbeat(true), 1500);
 }
@@ -444,7 +467,7 @@ function updateNet() {
   const parts = [];
   if (S.agent && S.created) {
     const age = (Date.now() - new Date(S.created)) / 36e5;
-    if (age > 12) parts.push(`Данные от ${fmtCreated(S.created)} — напишите боту «обновить»`);
+    if (age > 12) parts.push(postOK() ? `Данные от ${fmtCreated(S.created)} — обновляются, подождите минуту` : `Данные от ${fmtCreated(S.created)} — напишите боту «обновить»`);
   }
   if (q) parts.push(`Не отправлено заказов: ${q}`);
   n.textContent = parts.join(' · '); n.hidden = !parts.length;
@@ -635,7 +658,8 @@ function viewBossSync(v) {
   v.innerHTML = `<div class="card"><h2>Руководитель</h2>
     <div class="kv"><span class="mut">Данные из 1С на</span><span>${fmtCreated(S.created)}</span></div>
     <div class="kv"><span class="mut">Счетов за 7 дней</span><span>${S.boss.orders.length}</span></div>
-    <div class="kv"><span class="mut">Обновление</span><span class="${postOK() ? 'ok' : ''}">${postOK() ? 'автоматически' : 'файлом от бота'}</span></div></div>
+    <div class="kv"><span class="mut">Обновление</span><span class="${postOK() ? 'ok' : ''}">${postOK() ? 'автоматически' : 'файлом от бота'}</span></div>
+    ${lastLoadErr ? `<div class="kv"><span class="mut">Последняя попытка</span><span class="bad">${esc(lastLoadErr)}</span></div>` : ''}</div>
     ${postOK() ? '<button class="btn" id="refreshNow">Обновить сейчас</button>' : ''}
     <button class="btn sec" id="demo">Демо-режим для презентации</button>
     <button class="btn sec" id="pick">Загрузить файл данных</button>
@@ -941,6 +965,7 @@ function viewSync(v) {
   v.innerHTML = `<div class="card"><h2>${esc(S.agent ? S.agent.name || S.agent.login : '')}</h2>
     <div class="kv"><span class="mut">Данные на</span><span>${fmtCreated(S.created)}</span></div>
     <div class="kv"><span class="mut">Обновление данных</span><span class="${postOK() ? 'ok' : ''}">${postOK() ? 'автоматически' : 'файлом от бота'}</span></div>
+    ${lastLoadErr ? `<div class="kv"><span class="mut">Последняя попытка</span><span class="bad">${esc(lastLoadErr)}</span></div>` : ''}
     <div class="kv"><span class="mut">Склад</span><span>${esc(wh ? wh.name : 'все склады')}</span></div>
     <div class="kv"><span class="mut">Клиентов</span><span>${S.clients.size}</span></div>
     <div class="kv"><span class="mut">Товаров</span><span>${S.products.size}</span></div>
