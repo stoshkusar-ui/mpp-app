@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.3.2';
+const VERSION = '5.3.3';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -307,6 +307,7 @@ async function applyPendingData() {
     if (EDIT_ROUTES.includes(location.hash.slice(1).split('/')[0])) return;   // пока качали, начали заказ
     if (await importData(text, true)) {
       pendingData = null;
+      setTimeout(() => sendHeartbeat(false, true), 1000);   // руководитель сразу видит свежие данные в «статусе»
       toast(S.agent.role === 'boss' ? `Заказы МПП обновлены на ${fmtCreated(S.created)}` : `Данные обновлены: остатки и цены на ${fmtCreated(S.created)}`);
       render();
     }
@@ -338,10 +339,10 @@ async function reportError(msg) {
   setTimeout(() => sendHeartbeat(true), 1500);
 }
 let hbBusy = false;
-async function sendHeartbeat(urgent) {
+async function sendHeartbeat(urgent, now) {
   if (hbBusy || DEMO || !postOK() || !navigator.onLine || !S.agent.key || S.agent.role === 'boss') return;
   const last = await kvGet('hbAt', 0);
-  if (Date.now() - last < (urgent ? 2 * 60000 : 30 * 60000)) return;
+  if (!now && Date.now() - last < (urgent ? 2 * 60000 : 30 * 60000)) return;
   hbBusy = true;
   try {
     const err = await kvGet('lastErr', null);
