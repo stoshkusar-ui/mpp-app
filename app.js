@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.5.0';
+const VERSION = '5.5.1';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -1185,7 +1185,7 @@ async function demoNewClient(req) {
   if (BASE_BINS[req.bin]) { await applyNewClientResult(JSON.stringify({ l: S.agent.login, id: req.id, status: 'exists', msg: 'уже есть в 1С: ' + BASE_BINS[req.bin] })); render(); return; }
   const client = { id: 'demo-c-' + req.id.slice(0, 8), name: req.name, bin: req.bin, address: req.addr, phone: req.phone,
     price_type_id: 'pt-melk', debt: 0, has_contract: true, folder_id: req.folder_id };
-  await applyNewClientResult(JSON.stringify({ l: S.agent.login, id: req.id, status: 'created', msg: 'договор АС-999 от ' + new Date().toLocaleDateString('ru-RU'), client }));
+  await applyNewClientResult(JSON.stringify({ l: S.agent.login, id: req.id, status: 'created', msg: 'договор «Без договора» (Мелкооптовая цена)', client }));
   render();
 }
 // Пример счёта на оплату (в демо вместо PDF от бота)
