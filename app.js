@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.4.0';
+const VERSION = '5.5.0';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -1017,7 +1017,22 @@ async function checkUpdate() {
 // ---------- НОВЫЙ КЛИЕНТ ----------
 const NC_STATUS = { sent: 'Ждёт 1С', created: 'Создан в 1С', exists: 'Уже есть в 1С', error: 'Ошибка' };
 const NC_CLASS = { sent: 'sent', created: 'loaded', exists: 'queued', error: 'error' };
-const KINDS = [['too', 'ТОО (юрлицо)'], ['ip', 'ИП'], ['fl', 'Физическое лицо'], ['other', 'Другое юрлицо (АО, ГУ, КХ…)']];
+const KINDS = [['too', 'ТОО — Товарищество с ограниченной ответственностью'], ['ip', 'ИП — Индивидуальный предприниматель'], ['fl', 'Физическое лицо'], ['other', 'Другое юрлицо (АО, ГУ, КХ…)']];
+// Как 1С запишет наименование (то же правило, что в обработке)
+function ncNames(kind, name) {
+  let t = String(name || '').replace(/\s+/g, ' ').trim(), k = kind;
+  const F = [['ТОВАРИЩЕСТВО С ОГРАНИЧЕННОЙ ОТВЕТСТВЕННОСТЬЮ', 'too'], ['ИНДИВИДУАЛЬНЫЙ ПРЕДПРИНИМАТЕЛЬ', 'ip'], ['ТОО', 'too'], ['ИП', 'ip']];
+  for (const [p, v] of F) {
+    const u = t.toUpperCase();
+    if (u.startsWith(p + ' ') || u.startsWith(p + '"') || u.startsWith(p + '«')) { t = t.slice(p.length).trim(); if (k !== 'other') k = v; break; }
+    if (u.endsWith(' ' + p)) { t = t.slice(0, t.length - p.length).trim(); if (k !== 'other') k = v; break; }
+  }
+  while (t.length > 1 && '"«“„'.includes(t[0]) && '"»”“'.includes(t[t.length - 1])) t = t.slice(1, -1).trim();
+  t = t.replace(/[«»]/g, '"');
+  if (k === 'too') return { kind: k, short: t, full: 'Товарищество с ограниченной ответственностью "' + t + '"', jf: 'Юр. лицо' };
+  if (k === 'ip') return { kind: k, short: 'ИП ' + t, full: 'Индивидуальный предприниматель ' + t, jf: 'Физ. лицо' };
+  return { kind: k, short: t, full: t, jf: k === 'fl' ? 'Физ. лицо' : 'Юр. лицо' };
+}
 // Контрольная цифра ИИН/БИН Казахстана
 function binValid(b) {
   if (!/^\d{12}$/.test(b)) return false;
@@ -1039,7 +1054,8 @@ function viewNewClient(v) {
   v.innerHTML = (DEMO ? `<div class="card" style="font-size:13px;background:#fff7ed">ДЕМО: БИН <b>123456789013</b> — клиент будет создан; БИН <b>060240012348</b> — покажет «уже есть в 1С».</div>` : '')
     + `<div class="card mut" style="font-size:14px">Клиент будет создан в 1С в выбранной папке. Если такой БИН/ИИН уже есть в базе 1С — придёт уведомление, второй карточки не будет.</div>
     <label class="f">Вид</label><select class="f" id="kind">${KINDS.map(k => `<option value="${k[0]}" ${d.kind === k[0] ? 'selected' : ''}>${k[1]}</option>`).join('')}</select>
-    <label class="f">Наименование *</label><input class="f" id="name" value="${esc(d.name)}" placeholder="${d.kind === 'ip' ? 'ИП Иванов Иван Иванович' : d.kind === 'fl' ? 'Иванов Иван Иванович' : 'ТОО «Ромашка»'}">
+    <label class="f">${d.kind === 'ip' ? 'ФИО предпринимателя или название ИП *' : d.kind === 'fl' ? 'ФИО полностью *' : d.kind === 'too' ? 'Название ТОО (без «ТОО» и кавычек) *' : 'Наименование полностью *'}</label><input class="f" id="name" value="${esc(d.name)}" placeholder="${d.kind === 'ip' ? 'Иванов Иван Иванович' : d.kind === 'fl' ? 'Иванов Иван Иванович' : d.kind === 'too' ? 'Ромашка' : 'АО «Ромашка»'}">
+    <div id="namePrev" class="card" style="font-size:13px;margin-top:6px"></div>
     <label class="f">${d.kind === 'ip' || d.kind === 'fl' ? 'ИИН' : 'БИН'} * (12 цифр)</label><input class="f" id="bin" inputmode="numeric" maxlength="12" value="${esc(d.bin)}">
     <div id="binMsg" class="mut" style="font-size:13px;min-height:18px"></div>
     <label class="f">Телефон *</label><input class="f" id="phone" type="tel" value="${esc(d.phone)}" placeholder="+7 7__ ___ __ __">
@@ -1061,6 +1077,15 @@ function viewNewClient(v) {
     if (dup) { m.textContent = `Уже есть в вашей базе: ${dup.name}`; m.className = 'bad'; return; }
     m.textContent = 'БИН/ИИН корректный'; m.className = 'ok';
   };
+  const prev = () => {
+    const nm = $('#name').value.trim(), p = $('#namePrev');
+    if (!nm) { p.innerHTML = '<span class="mut">Вид организации 1С допишет полностью сама — выберите его выше.</span>'; return; }
+    const r = ncNames($('#kind').value, nm);
+    p.innerHTML = `<div class="mut">Так будет в 1С:</div><div>Наименование: <b>${esc(r.short)}</b></div><div>Полное: <b>${esc(r.full)}</b></div><div>Юр./физ. лицо: <b>${r.jf}</b></div>`
+      + (r.kind !== $('#kind').value ? `<div class="bad">Вид исправлен по наименованию: ${r.kind === 'ip' ? 'ИП' : 'ТОО'}</div>` : '');
+  };
+  $('#name').oninput = () => { prev(); sync(); };
+  prev();
   $('#bin').oninput = () => { checkBin(); sync(); };
   $('#kind').onchange = () => { sync(); viewNewClient(v); };
   $('#same').onchange = () => { sync(); $('#factBox').hidden = d.same; };
@@ -1074,7 +1099,9 @@ function viewNewClient(v) {
     const dup = [...S.clients.values()].find(c => (c.bin || '').trim() === d.bin);
     if (dup) { toast(`Клиент с этим БИН/ИИН уже есть у вас: ${dup.name}`); return; }
     if (S.newClients.some(n => n.bin === d.bin && n.status === 'sent')) { toast('Этот клиент уже отправлен и ждёт 1С'); return; }
-    const req = { id: uuid(), kind: d.kind, name: d.name, bin: d.bin, phone: d.phone, addr: d.addr, addr_fact: d.same ? d.addr : d.addr_fact,
+    const nn = ncNames(d.kind, d.name);
+    if (!nn.short) { toast('Укажите наименование'); return; }
+    const req = { id: uuid(), kind: nn.kind, name: nn.short, full: nn.full, bin: d.bin, phone: d.phone, addr: d.addr, addr_fact: d.same ? d.addr : d.addr_fact,
       email: d.email, contact: d.contact, folder_id: d.folder, comment: d.comment };
     if (!DEMO && !postOK()) { toast('Нужна автоотправка (почтальон). Загрузите свежий файл данных от бота.'); return; }
     if (!navigator.onLine && !DEMO) { toast('Нет интернета. Попробуйте, когда появится сеть.'); return; }
@@ -1158,7 +1185,7 @@ async function demoNewClient(req) {
   if (BASE_BINS[req.bin]) { await applyNewClientResult(JSON.stringify({ l: S.agent.login, id: req.id, status: 'exists', msg: 'уже есть в 1С: ' + BASE_BINS[req.bin] })); render(); return; }
   const client = { id: 'demo-c-' + req.id.slice(0, 8), name: req.name, bin: req.bin, address: req.addr, phone: req.phone,
     price_type_id: 'pt-melk', debt: 0, has_contract: true, folder_id: req.folder_id };
-  await applyNewClientResult(JSON.stringify({ l: S.agent.login, id: req.id, status: 'created', msg: 'договор с покупателем создан', client }));
+  await applyNewClientResult(JSON.stringify({ l: S.agent.login, id: req.id, status: 'created', msg: 'договор АС-999 от ' + new Date().toLocaleDateString('ru-RU'), client }));
   render();
 }
 // Пример счёта на оплату (в демо вместо PDF от бота)
