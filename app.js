@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.5.1';
+const VERSION = '5.5.2';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -94,6 +94,11 @@ async function importData(text, quiet) {
   try { d = JSON.parse(text); } catch (e) { throw new Error('Это не файл данных МПП'); }
   if (d && d.format === 'mpp-boss' && d.agent && Array.isArray(d.orders)) return importBoss(d, quiet);
   if (!d || d.format !== 'mpp-data' || !d.tables || !d.agent) throw new Error('Это не файл данных МПП');
+  if (DEMO && d.agent.login !== 'demo') {
+    if (!confirm('Сейчас включён демо-режим: в нём заказы в 1С не уходят. Выключить демо и загрузить рабочие данные?')) return false;
+    try { localStorage.removeItem('mpp_demo'); sessionStorage.setItem('mpp_pending_file', text); } catch (e) {}
+    location.reload(); return false;
+  }
   if (S.agent && S.agent.login && S.agent.login.toLowerCase() !== String(d.agent.login).toLowerCase()) {
     const unsent = [...S.orders.values()].filter(o => o.status === 'queued' || o.status === 'draft').length;
     if (!confirm(`Файл для другого МПП (${d.agent.name || d.agent.login}). Заменить данные на телефоне?` + (unsent ? ` Неотправленные заказы (${unsent}) будут удалены.` : ''))) return false;
@@ -1258,6 +1263,46 @@ function demoData() {
     tables: { warehouses: [{ id: 'w1', name: 'Склад Астана (демо)' }], price_types: pt, clients, products, prices, stock, folders }, orders: [] };
 }
 
+// Рабочие данные МПП попали в демо-базу (демо включили, потом загрузили свой файл / зарегистрировались).
+// В демо заказы в 1С не уходят. Переносим всё в рабочую базу, демо-заказы — черновиками, и выключаем демо.
+async function leaveDemoWithRealData() {
+  const all = {};
+  for (const s of STORES) all[s] = await getAll(s);
+  let moved = 0;
+  const real = await new Promise((res, rej) => {
+    const r = indexedDB.open('mpp', 2);
+    r.onupgradeneeded = () => STORES.forEach(s => r.result.objectStoreNames.contains(s) || r.result.createObjectStore(s, { keyPath: s === 'kv' ? 'k' : 'id' }));
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+  const rget = (st, k) => new Promise(res => { const q = real.transaction([st]).objectStore(st).get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(); });
+  const rAgent = await rget('kv', 'agent'), rCreated = await rget('kv', 'created');
+  const dCreated = (all.kv.find(x => x.k === 'created') || {}).v || '';
+  const takeAll = !rAgent || !rAgent.v || String(rAgent.v.login).toLowerCase() !== String(S.agent.login).toLowerCase() || !rCreated || String(rCreated.v) < String(dCreated);
+  const t = real.transaction(STORES, 'readwrite');
+  for (const s of STORES) {
+    if (s === 'orders') continue;
+    if (!takeAll) continue;
+    t.objectStore(s).clear();
+    for (const row of all[s]) t.objectStore(s).put(row);
+  }
+  for (const o of all.orders) {
+    const fake = /^ДЕМО-/.test(o.onec_number || '') || (o.status === 'sent' && !o.onec_number);
+    if (fake) {
+      delete o.onec_number; o.status = 'draft'; o.error = null; o.from_demo = true;
+      o.comment = (o.comment ? o.comment + ' ' : '') + '[не ушёл в 1С из демо]'; moved++;
+    }
+    if (fake || takeAll) t.objectStore('orders').put(o);
+  }
+  await new Promise((res, rej) => { t.oncomplete = res; t.onerror = t.onabort = () => rej(t.error); });
+  real.close();
+  try {
+    localStorage.removeItem('mpp_demo');
+    if (S.agent.role !== 'boss') localStorage.removeItem('mpp_boss');
+    localStorage.setItem('mpp_demo_fix', String(moved));
+  } catch (e) {}
+  location.hash = moved ? '#orders' : '#clients'; location.reload();
+}
+
 // ---------- запуск ----------
 (async function start() {
   if (location.hash === '#demo') {           // демо — только по ссылке руководителя; у МПП кнопки нет
@@ -1267,6 +1312,19 @@ function demoData() {
   }
   await openDB();
   await loadCore();                         // 1) клиенты и заказы — экран сразу
+  if (DEMO && S.agent && S.agent.login !== 'demo') { try { await leaveDemoWithRealData(); return; } catch (e) { console.error(e); } }
+  try {
+    const fx = localStorage.getItem('mpp_demo_fix');
+    if (fx !== null) {
+      localStorage.removeItem('mpp_demo_fix');
+      setTimeout(() => alert('Приложение было в демо-режиме, поэтому заказы не уходили в 1С. Демо выключено, ваши данные сохранены.'
+        + (+fx ? `\n\n${fx} заказ(ов), сделанных в демо, перенесены в «Заказы» черновиками с пометкой «не ушёл в 1С». Проверьте их и отправьте.` : '')), 800);
+    }
+  } catch (e) {}
+  if (!DEMO) {
+    let pf = null; try { pf = sessionStorage.getItem('mpp_pending_file'); sessionStorage.removeItem('mpp_pending_file'); } catch (e) {}
+    if (pf) { try { await importData(pf); } catch (e) { toast(e.message); } }
+  }
   if (DEMO) {
     document.body.classList.add('demo');
     if (!S.agent) { await importData(JSON.stringify(demoData()), true); }
