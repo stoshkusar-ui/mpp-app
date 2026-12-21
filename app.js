@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.6.0';
+const VERSION = '5.6.1';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -85,8 +85,14 @@ const orderWh = o => (o && o.warehouse_id && whList().includes(o.warehouse_id)) 
 const stockOf = (pid, wh) => { const m = S.stockBy && S.stockBy.get(wh || mainWh()); return (m && m.get(pid)) || 0; };
 // Тип цен клиента по договору (или по умолчанию)
 const clientPT = client => (client && client.price_type_id) || (S.agent && S.agent.price_type_id) || '';
-// Тип цен заказа: выбранный МПП или по договору клиента
-const orderPT = (o, client) => o.price_type_id || clientPT(client);
+// Правило типа цен склада (магазин — розничная или по договору, уценка — дилерская)
+const whRule = wh => (S.agent && Array.isArray(S.agent.warehouse_pt)) ? S.agent.warehouse_pt.find(r => r.warehouse_id === wh) || null : null;
+// Тип цен заказа: у дополнительного склада — по его правилу; иначе выбранный МПП или по договору клиента
+function orderPT(o, client) {
+  const r = whRule(orderWh(o));
+  if (r) return (r.by_contract && client && client.price_type_id) ? client.price_type_id : r.price_type_id;
+  return o.price_type_id || clientPT(client);
+}
 // Типы цен для выбора: только из договоров клиентов этого МПП
 function allowedPT() {
   let ids = (S.agent && Array.isArray(S.agent.price_type_ids) && S.agent.price_type_ids.length) ? S.agent.price_type_ids : null;
@@ -830,7 +836,7 @@ function viewProducts(v) {
     const list = productList(ui.prodQ, ui.prodGrp, ui.onlyStock, ui.prodWh);
     $('#res').innerHTML = !list.length ? '<div class="empty">Нет товаров</div>' :
       `<div class="list">${list.slice(0, 200).map(p => { const s = stockOf(p.id, ui.prodWh); return `<div class="row">
-        <div class="main"><div class="nm">${esc(p.name)}</div><div class="sub">${esc(p.sku || '')} · ${money(priceFor(p.id))} ₸</div></div>
+        <div class="main"><div class="nm">${esc(p.name)}</div><div class="sub">${esc(p.sku || '')} · ${money(priceFor(p.id, null, (whRule(ui.prodWh) || {}).price_type_id))} ₸</div></div>
         <div class="rt ${s > 0 ? 'ok' : 'mut'}">${qfmt(s)} ${esc(p.unit || '')}</div></div>`; }).join('')}</div>
         ${list.length > 200 ? `<div class="more">Показано 200 из ${list.length}. Уточните поиск.</div>` : ''}`;
   };
@@ -851,7 +857,8 @@ function viewOrder(v, id) {
   const whs = whList();
   v.innerHTML = `${whs.length > 1 ? `<label class="f" style="margin-top:0">Склад (с него будет счёт)</label>
     <select class="f" id="wh" style="margin-bottom:8px">${whs.map(w => `<option value="${esc(w)}" ${w === orderWh(o) ? 'selected' : ''}>${esc(whName(w))}${w === mainWh() ? ' (основной)' : ''}</option>`).join('')}</select>` : ''}
-    ${pts.length > 1 ? `<label class="f" style="margin-top:0">Тип цен</label>
+    ${whRule(orderWh(o)) ? `<div class="kv" style="margin:0 0 8px"><span class="mut">Тип цен</span><span><b>${esc((S.price_types.get(curPT) || {}).name || '—')}</b> <span class="mut">— склад ${esc(whName(orderWh(o)))}</span></span></div>`
+    : pts.length > 1 ? `<label class="f" style="margin-top:0">Тип цен</label>
     <select class="f" id="pt" style="margin-bottom:8px">${pts.map(t => `<option value="${esc(t.id)}" ${t.id === curPT ? 'selected' : ''}>${esc(t.name)}${t.id === defPT ? ' (по договору)' : ''}</option>`).join('')}
       ${pts.some(t => t.id === curPT) ? '' : `<option value="${esc(curPT)}" selected>${esc((S.price_types.get(curPT) || {}).name || 'по договору')}</option>`}</select>` : ''}
     <input class="search" id="q" placeholder="Поиск товара" value="${esc(ui.orderQ)}">
@@ -904,9 +911,10 @@ function viewOrder(v, id) {
   };
   if ($('#wh')) $('#wh').onchange = e => {
     o.warehouse_id = e.target.value === mainWh() ? '' : e.target.value;
+    for (const i of o.items) i.price = priceFor(i.product_id, c, orderPT(o, c));   // цены по типу цен склада
     const short = o.items.filter(i => stockOf(i.product_id, orderWh(o)) < i.qty).length;
-    save(); draw();
-    toast('Склад: ' + whName(orderWh(o)) + (short ? `. Не хватает остатка: ${short} поз.` : ''));
+    putOrder(o); const ob = document.querySelector('.bar'); if (ob) ob.remove(); viewOrder(v, id);
+    toast('Склад: ' + whName(orderWh(o)) + ', цены: ' + ((S.price_types.get(orderPT(o, c)) || {}).name || '') + (short ? `. Не хватает остатка: ${short} поз.` : ''));
   };
   $('#os').onchange = e => { ui.orderOnlyStock = e.target.checked; try { localStorage.setItem('orderOnlyStock', e.target.checked ? '1' : '0'); } catch (x) {} draw(); };
   draw(); sum();
