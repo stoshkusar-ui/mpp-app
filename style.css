@@ -62,3 +62,4 @@ body.demo #top::after{content:'ДЕМО';position:absolute;right:56px;top:50%;tr
 .invt{width:100%;border-collapse:collapse;font-size:13px;margin:10px 0}.invt th,.invt td{border:1px solid var(--line);padding:4px 6px;text-align:left}.invt td:nth-child(n+3){text-align:right;white-space:nowrap}
 @media print{#top,#tabs,.btn,#toast,.card.mut,#net{display:none!important}body{background:#fff}.card{box-shadow:none;border:0}}
 .invt{table-layout:fixed}.invt th:first-child,.invt td:first-child{width:52%;overflow-wrap:anywhere}.invt th:nth-child(2),.invt td:nth-child(2){width:12%}
+.btn.ship{background:#0f766e}

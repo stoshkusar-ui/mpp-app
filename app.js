@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.6.1';
+const VERSION = '5.7.0';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -140,8 +140,10 @@ async function importData(text, quiet) {
   let changed = 0;
   for (const x of d.orders || []) {
     const o = S.orders.get(x.id);
-    if (o && (o.status !== x.status || o.onec_number !== x.onec_number)) {
-      o.status = x.status; o.onec_number = x.onec_number; o.error = x.error || null; ost.put(o); changed++;
+    if (o && (o.status !== x.status || o.onec_number !== x.onec_number || (x.ship_number && o.ship_n !== x.ship_number))) {
+      o.status = x.status; o.onec_number = x.onec_number; o.error = x.error || null;
+      if (x.ship_number) { o.ship_n = x.ship_number; o.ship_e = null; }
+      ost.put(o); changed++;
     }
   }
   const kv = t.objectStore('kv');
@@ -209,7 +211,7 @@ function ordersFile(list) {
   const body = { format: 'mpp-orders', version: 1, login: S.agent && S.agent.login, name: S.agent && S.agent.name, key: S.agent && S.agent.key,
     created: new Date().toISOString(), orders: list.map(o => {
       const c = S.clients.get(o.client_id);
-      return { id: o.id, client_id: o.client_id, client_name: c ? c.name : '', price_type_id: orderPT(o, c), warehouse_id: orderWh(o), doc_date: o.doc_date, ship_date: o.ship_date,
+      return { id: o.id, client_id: o.client_id, client_name: c ? c.name : '', price_type_id: orderPT(o, c), warehouse_id: orderWh(o), ship: !!o.ship, doc_date: o.doc_date, ship_date: o.ship_date,
         comment: o.comment, items: o.items.map(i => ({ product_id: i.product_id, name: (S.products.get(i.product_id) || {}).name || '', qty: i.qty, price: Math.round(i.price || 0) })) };
     }) };
   const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
@@ -253,7 +255,7 @@ async function pollStatuses() {
     const u = `https://api.telegram.org/bot${S.agent.post.token}/getUpdates?timeout=0&limit=100&allowed_updates=${encodeURIComponent('["channel_post"]')}`;
     const j = await (await fetch(u, { cache: 'no-store' })).json();
     if (!j.ok) return;
-    let changed = 0, loaded = [], df = null;
+    let changed = 0, loaded = [], shipped = [], shipErr = [], df = null;
     for (const up of j.result) {
       const cp = up.channel_post;
       // файл данных для этого МПП: «#df ЛОГИН СОЗДАН» + zip (берём самый свежий)
@@ -271,15 +273,20 @@ async function pollStatuses() {
       for (const x of d.o) {
         const o = S.orders.get(x.id);
         if (!o || o.status === 'loaded' && x.status !== 'loaded') continue;
-        if (o.status !== x.status || (o.onec_number || '') !== (x.n || '')) {
+        const shipCh = (x.s && o.ship_n !== x.s) || (x.se && o.ship_e !== x.se);
+        if (o.status !== x.status || (o.onec_number || '') !== (x.n || '') || shipCh) {
+          const wasLoaded = o.status === 'loaded' && o.onec_number === (x.n || '');
           o.status = x.status; o.onec_number = x.n || ''; o.error = x.e || null;
+          if (x.s) { o.ship_n = x.s; o.ship_e = null; } else if (x.se) o.ship_e = x.se;
           await putOrder(o); changed++;
-          if (x.status === 'loaded') loaded.push(x.n);
+          if (x.s) shipped.push(x.s); else if (x.se) shipErr.push(x.se); else if (x.status === 'loaded' && !wasLoaded) loaded.push(x.n);
         }
       }
     }
     if (changed) {
-      if (loaded.length) toast(`В 1С создан счёт № ${loaded.join(', ')}`);
+      if (shipped.length) toast(`Реализация проведена № ${shipped.join(', ')}`);
+      else if (shipErr.length) toast('Реализация не проведена: ' + shipErr[0]);
+      else if (loaded.length) toast(`В 1С создан счёт № ${loaded.join(', ')}`);
       const r = location.hash.slice(1).split('/')[0];
       if (['orders', 'cart', 'client', 'clients', 'sync', ''].includes(r)) render();
     }
@@ -508,7 +515,11 @@ function setTab(name) {
 }
 const ui = { clientQ: '', prodQ: '', prodGrp: '', orderQ: '', orderGrp: '', onlyStock: false, orderOnlyStock: localStorage.getItem('orderOnlyStock') !== '0' };
 const STATUS = { draft: 'Черновик', queued: 'Не отправлен', sent: 'Ждёт 1С', loaded: 'В 1С', error: 'Ошибка' };
-const badge = o => `<span class="badge ${o.status}">${STATUS[o.status] || o.status}${o.onec_number ? ' № ' + esc(o.onec_number) : ''}</span>`;
+const badge = o => (o.ship_n ? `<span class="badge loaded">🚚 Реализация № ${esc(o.ship_n)}</span>`
+  : `<span class="badge ${o.status}">${o.status === 'sent' && o.ship ? 'Ждёт реализацию' : (STATUS[o.status] || o.status)}${o.onec_number ? ' № ' + esc(o.onec_number) : ''}</span>`)
+  + (o.ship_e && !o.ship_n && o.status === 'loaded' ? ' <span class="badge error">реализация не проведена</span>' : '');
+// заказ можно править, пока по нему нет счёта в 1С
+const canEdit = o => ['draft', 'queued', 'error'].includes(o.status) && !o.onec_number;
 const orderTotal = o => o.items.reduce((s, i) => s + i.qty * i.price, 0);
 
 function render() {
@@ -792,7 +803,7 @@ function viewPickClient(v) {
 }
 function orderRow(o, withDel) {
   const c = S.clients.get(o.client_id);
-  const href = o.status === 'draft' || o.status === 'queued' || o.status === 'error' ? `#order/${o.id}` : `#cart/${o.id}`;
+  const href = canEdit(o) ? `#order/${o.id}` : `#cart/${o.id}`;
   return `<a class="row" href="${href}"><div class="main"><div class="nm">${esc(c ? c.name : 'Клиент удалён')}</div>
     <div class="sub">${new Date(o.created).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' })} · ${o.items.length} поз.${o.warehouse_id && o.warehouse_id !== mainWh() ? ' · <span class="warn">' + esc(whName(o.warehouse_id)) + '</span>' : ''} ${o.error ? '<span class="bad">· ' + esc(o.error) + '</span>' : ''}</div></div>
     <div class="rt">${money(orderTotal(o))}<br>${badge(o)}</div>${withDel ? `<button class="del" data-del="${o.id}" aria-label="Удалить заказ">🗑</button>` : ''}</a>`;
@@ -849,7 +860,7 @@ function viewProducts(v) {
 function viewOrder(v, id) {
   const o = S.orders.get(id);
   if (!o) { location.hash = '#orders'; return; }
-  if (!['draft', 'queued', 'error'].includes(o.status)) { location.hash = '#cart/' + id; return; }
+  if (!canEdit(o)) { location.hash = '#cart/' + id; return; }
   const c = S.clients.get(o.client_id);
   setHeader('Заказ: ' + (c ? c.name : ''), '#client/' + encodeURIComponent(o.client_id)); setTab('clients');
   for (const i of o.items) i.price = Math.round(i.price || 0);   // старые черновики с тиынами
@@ -924,7 +935,8 @@ function viewCart(v, id) {
   const o = S.orders.get(id);
   if (!o) { location.hash = '#orders'; return; }
   const c = S.clients.get(o.client_id);
-  const edit = ['draft', 'queued', 'error'].includes(o.status);
+  const edit = canEdit(o);
+  const canShip = !!(S.agent && S.agent.can_ship);
   setHeader(edit ? 'Корзина' : 'Заказ', true); setTab('orders');
   const rows = o.items.map(i => { const p = S.products.get(i.product_id); return `<div class="row"><div class="main">
       <div class="nm">${esc(p ? p.name : 'Товар удалён')}</div><div class="sub">${qfmt(i.qty)} × ${money(i.price)}</div></div>
@@ -932,6 +944,9 @@ function viewCart(v, id) {
   v.innerHTML = `<div class="card"><h2>${esc(c ? c.name : '')}</h2>
     <div class="kv"><span class="mut">Статус</span>${badge(o)}</div>
     ${o.error ? `<div class="bad" style="font-size:14px">${esc(o.error)}</div>` : ''}
+    ${o.onec_number ? `<div class="kv"><span class="mut">Счёт</span><span>№ ${esc(o.onec_number)}</span></div>` : ''}
+    ${o.ship_n ? `<div class="kv"><span class="mut">Реализация</span><b>№ ${esc(o.ship_n)} — проведена</b></div>` : ''}
+    ${o.ship_e && !o.ship_n ? `<div class="bad" style="font-size:14px">Реализация не проведена: ${esc(o.ship_e)}</div>` : ''}
     ${whList().length > 1 || (o.warehouse_id && o.warehouse_id !== mainWh()) ? `<div class="kv"><span class="mut">Склад</span><span>${esc(whName(orderWh(o)))}</span></div>` : ''}
     <div class="kv"><span class="mut">Тип цен</span><span>${esc((S.price_types.get(orderPT(o, c)) || {}).name || '—')}${o.price_type_id ? ' <span class="warn">(выбран)</span>' : ''}</span></div>
     <div class="kv"><span class="mut">Сумма</span><b>${money(orderTotal(o))} ₸</b></div></div>
@@ -941,13 +956,25 @@ function viewCart(v, id) {
     <div class="list" style="margin-top:10px">${rows || '<div class="empty">Корзина пуста</div>'}</div>
     ${edit ? `<a class="btn sec" href="#order/${o.id}">Изменить товары</a>
       <button class="btn" id="send" ${o.items.length ? '' : 'disabled'}>Сохранить и отправить в офис</button>
+      ${canShip ? `<button class="btn ship" id="sendShip" ${o.items.length ? '' : 'disabled'}>🚚 Отправить и провести реализацию</button>` : ''}
       <button class="btn sec" id="later" ${o.items.length ? '' : 'disabled'}>Сохранить, отправить позже</button>
       <button class="btn danger" id="del">Удалить заказ</button>` :
       ((o.status === 'loaded' || o.status === 'sent') ? `<button class="btn" id="inv">Получить счёт на оплату</button>` : '')
+      + (canShip && o.status === 'loaded' && !o.ship_n ? `<button class="btn ship" id="ship">🚚 ${o.ship_e ? 'Провести реализацию ещё раз' : 'Провести реализацию по счёту'}</button>` : '')
       + (o.status === 'sent' ? `<div class="card mut" style="font-size:14px">Если от бота нет ответа с номером счёта, нажмите «Отправить ещё раз». Дубля в 1С не будет.</div>
       <button class="btn sec" id="resend">Отправить ещё раз</button>` : '')
       + `<button class="btn sec" id="copy">Повторить заказ</button>`}`;
   if (!edit && (o.status === 'loaded' || o.status === 'sent')) $('#inv').onclick = () => requestInvoice(o);
+  const askShip = () => confirm(`Провести реализацию в 1С?\n\n${c ? c.name : ''}\nСклад: ${whName(orderWh(o))}\nСумма: ${money(orderTotal(o))} ₸\n\nТовар спишется со склада, клиенту начислится долг. Если товара не хватит, реализация не создастся.`);
+  if ($('#ship')) $('#ship').onclick = async () => {
+    if (!askShip()) return;
+    o.ship = true; o.ship_e = null; o.status = 'queued'; await putOrder(o); location.hash = '#orders'; await sendOrders();
+  };
+  if ($('#sendShip')) $('#sendShip').onclick = async () => {
+    if (!askShip()) return;
+    o.ship_date = $('#sd').value; o.comment = $('#cm').value; o.ship = true; o.ship_e = null; o.status = 'queued'; o.error = null;
+    S.orders.set(o.id, o); location.hash = '#orders'; await sendOrders(); await putOrder(o); render();
+  };
   if (!edit && o.status === 'sent') $('#resend').onclick = async () => { o.status = 'queued'; await putOrder(o); location.hash = '#orders'; await sendOrders(); };
   if (edit) {
     $('#sd').onchange = e => { o.ship_date = e.target.value; putOrder(o); };
@@ -1217,7 +1244,10 @@ async function demoSend(list) {
     const nums = [];
     for (const o of list) {
       demoSeq = (await kvGet('demoSeq', 0)) + 1; await kvSet('demoSeq', demoSeq);
-      o.status = 'loaded'; o.onec_number = 'ДЕМО-' + String(demoSeq).padStart(4, '0'); nums.push(o.onec_number); await putOrder(o);
+      if (!o.onec_number) o.onec_number = 'ДЕМО-' + String(demoSeq).padStart(4, '0');
+      o.status = 'loaded'; nums.push(o.onec_number);
+      if (o.ship) o.ship_n = 'ДЕМО-Р' + String(demoSeq).padStart(4, '0');
+      await putOrder(o);
     }
     toast(`В 1С создан счёт № ${nums.join(', ')}`); render();
   }, 4000);
@@ -1297,7 +1327,7 @@ function demoData() {
     phone: `+7 701 555 ${String(10 + i).padStart(2, '0')} ${String(30 + i).padStart(2, '0')}`, price_type_id: i % 4 === 1 ? 'pt-krup' : 'pt-melk',
     debt: i % 3 === 0 ? (i + 1) * 12500 : 0, has_contract: i !== 7, folder_id: fl[i] }));
   return { format: 'mpp-data', version: 1, created: new Date().toISOString(),
-    agent: { login: 'demo', name: 'Демо МПП', warehouse_id: 'w1', price_type_id: 'pt-melk', price_type_ids: pt.map(t => t.id) },
+    agent: { login: 'demo', name: 'Демо МПП', can_ship: true, warehouse_id: 'w1', price_type_id: 'pt-melk', price_type_ids: pt.map(t => t.id) },
     tables: { warehouses: [{ id: 'w1', name: 'Склад Астана (демо)' }], price_types: pt, clients, products, prices, stock, folders }, orders: [] };
 }
 
