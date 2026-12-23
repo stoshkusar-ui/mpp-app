@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.7.0';
+const VERSION = '5.7.1';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -484,6 +484,23 @@ async function requestInvoice(o) {
   toast('Напишите боту в Telegram «счёт» — он пришлёт список счетов с кнопками.');
 }
 
+// Складская накладная по проведённой реализации — PDF придёт от бота
+async function requestNakl(o) {
+  if (DEMO) { toast('В демо накладная не формируется. В работе PDF придёт от бота в Telegram.'); return; }
+  if (postOK() && navigator.onLine) {
+    try {
+      const fd = new FormData();
+      fd.append('chat_id', S.agent.post.chat);
+      fd.append('text', `/nakl ${o.id} ${S.agent.login} ${S.agent.key}`);
+      await postCall('sendMessage', fd);
+      toast('Запрос отправлен. Накладная в PDF придёт от бота в Telegram в течение минуты.');
+      return;
+    } catch (e) { /* пробуем через ссылку на бота */ }
+  }
+  if (S.agent && S.agent.bot) { location.href = `https://t.me/${S.agent.bot}?start=nak_${o.id}`; return; }
+  toast('Нет связи с ботом. Попробуйте позже.');
+}
+
 async function resetAll() {
   if (DEMO) return demoRestart();
   const unsent = [...S.orders.values()].filter(o => o.status === 'queued' || o.status === 'draft').length;
@@ -960,12 +977,14 @@ function viewCart(v, id) {
       <button class="btn sec" id="later" ${o.items.length ? '' : 'disabled'}>Сохранить, отправить позже</button>
       <button class="btn danger" id="del">Удалить заказ</button>` :
       ((o.status === 'loaded' || o.status === 'sent') ? `<button class="btn" id="inv">Получить счёт на оплату</button>` : '')
+      + (o.ship_n ? `<button class="btn ship" id="nakl">📦 Получить накладную</button>` : '')
       + (canShip && o.status === 'loaded' && !o.ship_n ? `<button class="btn ship" id="ship">🚚 ${o.ship_e ? 'Провести реализацию ещё раз' : 'Провести реализацию по счёту'}</button>` : '')
       + (o.status === 'sent' ? `<div class="card mut" style="font-size:14px">Если от бота нет ответа с номером счёта, нажмите «Отправить ещё раз». Дубля в 1С не будет.</div>
       <button class="btn sec" id="resend">Отправить ещё раз</button>` : '')
       + `<button class="btn sec" id="copy">Повторить заказ</button>`}`;
   if (!edit && (o.status === 'loaded' || o.status === 'sent')) $('#inv').onclick = () => requestInvoice(o);
   const askShip = () => confirm(`Провести реализацию в 1С?\n\n${c ? c.name : ''}\nСклад: ${whName(orderWh(o))}\nСумма: ${money(orderTotal(o))} ₸\n\nТовар спишется со склада, клиенту начислится долг. Если товара не хватит, реализация не создастся.`);
+  if ($('#nakl')) $('#nakl').onclick = () => requestNakl(o);
   if ($('#ship')) $('#ship').onclick = async () => {
     if (!askShip()) return;
     o.ship = true; o.ship_e = null; o.status = 'queued'; await putOrder(o); location.hash = '#orders'; await sendOrders();
