@@ -1,6 +1,6 @@
 'use strict';
 // МПП Заказы — офлайн-приложение торгового представителя
-const VERSION = '5.7.1';
+const VERSION = '5.8.0';
 // Демо-режим для презентации: отдельная база на телефоне, рабочие данные не затрагиваются
 // Кнопка демо видна только на телефоне руководителя: включается один раз ссылкой …/mpp-app/#demo
 const BOSS = (() => { try { return localStorage.getItem('mpp_boss') === '1'; } catch (e) { return false; } })();
@@ -403,7 +403,7 @@ async function sendHeartbeat(urgent, now) {
   try {
     const err = await kvGet('lastErr', null);
     const cnt = st => [...S.orders.values()].filter(o => o.status === st).length;
-    const body = { l: S.agent.login, k: S.agent.key, v: VERSION, c: S.created || '', q: cnt('queued'), w: cnt('sent'), e: err ? err.msg : '' };
+    const body = { l: S.agent.login, k: S.agent.key, v: VERSION + (OLD_HOST ? ' (старый адрес)' : ''), c: S.created || '', q: cnt('queued'), w: cnt('sent'), e: err ? err.msg : '' };
     const fd = new FormData();
     fd.append('chat_id', S.agent.post.chat);
     fd.append('text', '#hb ' + JSON.stringify(body));
@@ -539,8 +539,26 @@ const badge = o => (o.ship_n ? `<span class="badge loaded">🚚 Реализац
 const canEdit = o => ['draft', 'queued', 'error'].includes(o.status) && !o.onec_number;
 const orderTotal = o => o.items.reduce((s, i) => s + i.qty * i.price, 0);
 
+// Переезд на новый адрес: старое приложение (github.io) показывает плашку со ссылкой
+const NEW_URL = 'https://mpp-zakazy.pages.dev/';
+const OLD_HOST = /github\.io$/i.test(location.hostname);
+function movedBanner() {
+  if (!OLD_HOST) return;
+  let b = document.getElementById('moved');
+  if (!b) {
+    b = document.createElement('div'); b.id = 'moved';
+    b.style.cssText = 'background:#b42318;color:#fff;padding:10px 12px;font-size:14px;line-height:1.35';
+    document.getElementById('top').after(b);
+  }
+  const q = [...S.orders.values()].filter(o => o.status === 'queued' || o.status === 'draft' || o.status === 'error').length;
+  b.innerHTML = '<b>Приложение переехало на новый адрес.</b> Это старое скоро перестанет работать.<br>'
+    + (q ? `Сначала отправьте неотправленные заказы (${q}) — откройте «Заказы».<br>` : '')
+    + '1) Откройте новое приложение и установите его на главный экран. 2) Напишите боту «файл» и откройте присланный файл в новом приложении.<br>'
+    + `<a href="${NEW_URL}" target="_blank" rel="noopener" style="display:inline-block;margin-top:6px;background:#fff;color:#b42318;padding:6px 10px;border-radius:8px;font-weight:700;text-decoration:none">Открыть новое приложение</a>`;
+}
+
 function render() {
-  updateNet();
+  updateNet(); movedBanner();
   const v = $('#view'); const [route, arg] = location.hash.slice(1).split('/');
   if (route === 'demo') { if (!DEMO && enterDemo()) return; history.replaceState(null, '', S.agent ? '#clients' : '#welcome'); return render(); }
   if (!S.agent) return viewWelcome(v);
@@ -1273,7 +1291,7 @@ async function demoSend(list) {
 }
 async function demoNewClient(req) {
   const n = S.newClients.find(x => x.id === req.id); if (!n) return;
-  const BASE_BINS = { '060240012348': 'ТОО «Астана Строй Маркет» — папка «Порот В.И. / Павлодар»' };
+  const BASE_BINS = { '060240012348': 'ТОО «Демо Строй» — папка «Петров Б.Н. / Павлодар»' };
   if (BASE_BINS[req.bin]) { await applyNewClientResult(JSON.stringify({ l: S.agent.login, id: req.id, status: 'exists', msg: 'уже есть в 1С: ' + BASE_BINS[req.bin] })); render(); return; }
   const client = { id: 'demo-c-' + req.id.slice(0, 8), name: req.name, bin: req.bin, address: req.addr, phone: req.phone,
     price_type_id: 'pt-melk', debt: 0, has_contract: true, folder_id: req.folder_id };
@@ -1305,8 +1323,8 @@ function viewBossDemo(v) {
   const mine = [...S.orders.values()].filter(o => o.status === 'loaded');
   const mySum = mine.reduce((s, o) => s + orderTotal(o), 0);
   const rows = [['Демо МПП (вы)', mySum, mine.length, 0, 4820000 + mySum, 41 + mine.length],
-    ['Хасаншин В.А.', 1245600, 6, 0, 18350400, 87], ['Порот В.И. (Павлодар)', 684300, 4, 1, 9120700, 52],
-    ['Пугачёв В.А. (Кокшетау)', 412900, 3, 0, 6011200, 38], ['Розница МСЦ', 238500, 9, 0, 3940300, 140]];
+    ['Иванов А.С.', 1245600, 6, 0, 18350400, 87], ['Петров Б.Н. (Павлодар)', 684300, 4, 1, 9120700, 52],
+    ['Сидоров В.К. (Кокшетау)', 412900, 3, 0, 6011200, 38], ['Розница Центр', 238500, 9, 0, 3940300, 140]];
   const day = rows.reduce((s, r) => s + r[1], 0), cnt = rows.reduce((s, r) => s + r[2], 0), dev = rows.reduce((s, r) => s + r[3], 0), mon = rows.reduce((s, r) => s + r[4], 0);
   v.innerHTML = `<div class="card mut" style="font-size:13px">ДЕМО. В рабочем режиме бот присылает эту сводку руководителю в Telegram в будни в 18:00, Excel — по запросу.</div>
     <div class="card"><h2>📊 Отгрузки МПП за ${new Date().toLocaleDateString('ru-RU')}</h2>
@@ -1316,7 +1334,7 @@ function viewBossDemo(v) {
     <div class="kv"><span class="mut">С начала месяца</span><b>${money(mon)} ₸</b></div></div>
     <div class="list">${rows.map(r => `<div class="row"><div class="main"><div class="nm">${esc(r[0])}</div>
       <div class="sub">месяц: ${money(r[4])} ₸ (${r[5]})</div></div><div class="rt">${r[2] ? money(r[1]) + ' ₸' : '—'}<br>${r[2] ? (r[3] ? `<span class="bad">⚠️ ${r[3]}</span>` : '<span class="ok">✅</span>') : ''}</div></div>`).join('')}</div>
-    <div class="card" style="font-size:14px"><b>⚠️ Отклонение от цены договора</b><br>Порот В.И. · № 20000013041 · ТОО «Северный Двор»<br>
+    <div class="card" style="font-size:14px"><b>⚠️ Отклонение от цены договора</b><br>Петров Б.Н. · № 20000013041 · ТОО «Северный Двор»<br>
     договор: Мелкооптовая цена; по факту: Крупнооптовая цена<br>строк с отклонением 2 из 5, разница −18 400 ₸</div>`;
 }
 // Вымышленные данные для презентации
